@@ -2,6 +2,7 @@ pub mod udev;
 pub mod worker;
 
 use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,21 +15,23 @@ use crate::protocol::catalog::{
     DriverKind, GENERIC_NRF54L_SPEC, MouseModelSpec, lookup_by_vid_pid,
 };
 use crate::protocol::codec::{
-    FeatureAck, ProtocolError, TELINK_BA_REPORT_LEN, VISION_AP_REPORT_ID,
-    build_read_eeprom_report, build_telink_ba_read, build_telink_ba_write, build_vision_ap_report,
-    build_write_eeprom_report, decode_button_action, decode_dpi_stages_for, decode_linear_ripple,
-    decode_profile_name, decode_telemetry_report, decode_telink_8273_telemetry,
-    decode_telink_8373_telemetry, encode_button_action, encode_linear_ripple,
-    encode_profile_name, parse_feature_ack_payload, vision_ap_checksum,
+    FeatureAck, ProtocolError, TELINK_8273_TELEMETRY_ID, TELINK_8373_TELEMETRY_ID,
+    TELINK_BA_REPORT_ID, TELINK_BA_REPORT_LEN, VISION_AP_REPORT_ID, build_read_eeprom_report,
+    build_telink_ba_read, build_telink_ba_write, build_vision_ap_report, build_write_eeprom_report,
+    decode_button_action, decode_dpi_stages_for, decode_linear_ripple, decode_profile_name,
+    decode_telemetry_report, decode_telink_8273_telemetry, decode_telink_8373_telemetry,
+    encode_button_action, encode_linear_ripple, encode_profile_name, parse_feature_ack_payload,
+    vision_ap_checksum,
 };
 use crate::protocol::{
     ADDR_CONFIG_CURRENT, ADDR_RF_PROTOCOL, BatteryStatus, ButtonAction, CommProtocol,
     ConnectionMode, DEBOUNCE_MAX_MS, DPI_MAX_STAGES, DeviceSnapshot, DiyAction, DpiAction,
     DpiConfig, DpiStage, FEATURE_ACK_REPORT_LEN, MouseButtonMask, PerformanceConfig,
-    PhysicalButton, PollingRate, ProfileSlotInfo, RAPOO_VID, REPORT_ID_FEATURE_ACK, RfStrategy,
-    SENSOR_ANGLE_MAX, SENSOR_ANGLE_MIN, SLEEP_TIME_MAX_MIN, SLEEP_TIME_MIN_MIN, SLEEP_TIME_OFF,
-    SpecialAction, TELEMETRY_REPORT_LEN, TelemetrySnapshot, VENDOR_USAGE_CONFIG, VENDOR_USAGE_PAGE,
-    WheelDirection, clamp_dpi_for,
+    PhysicalButton, PollingRate, ProfileSlotInfo, RAPOO_VID, REPORT_ID_COMMAND,
+    REPORT_ID_FEATURE_ACK, REPORT_ID_TELEMETRY, RfStrategy, SENSOR_ANGLE_MAX, SENSOR_ANGLE_MIN,
+    SLEEP_TIME_MAX_MIN, SLEEP_TIME_MIN_MIN, SLEEP_TIME_OFF, SpecialAction, TELEMETRY_REPORT_LEN,
+    TelemetrySnapshot, VENDOR_USAGE_CONFIG, VENDOR_USAGE_FEATURE, VENDOR_USAGE_OUTPUT,
+    VENDOR_USAGE_PAGE, WheelDirection, clamp_dpi_for,
 };
 
 const MAX_RETRIES: usize = 6;
@@ -169,9 +172,245 @@ impl DetectedDevice {
     }
 }
 
+/// Report IDs declared inside a HID Report Descriptor, grouped by direction.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ReportDescriptorCaps {
+    input_ids: Vec<u8>,
+    output_ids: Vec<u8>,
+    feature_ids: Vec<u8>,
+}
+
+impl ReportDescriptorCaps {
+    fn has_output(&self, report_id: u8) -> bool {
+        self.output_ids.contains(&report_id)
+    }
+
+    fn has_feature(&self, report_id: u8) -> bool {
+        self.feature_ids.contains(&report_id)
+    }
+
+    fn has_input(&self, report_id: u8) -> bool {
+        self.input_ids.contains(&report_id)
+    }
+
+    fn has_any_input(&self) -> bool {
+        !self.input_ids.is_empty()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.input_ids.is_empty() && self.output_ids.is_empty() && self.feature_ids.is_empty()
+    }
+}
+
+/// Parse standard USB HID 1.11 report descriptor bytes to collect Input/Output/Feature Report IDs.
+fn parse_report_descriptor_caps(desc: &[u8]) -> ReportDescriptorCaps {
+    let mut caps = ReportDescriptorCaps::default();
+    let mut current_report_id: u8 = 0;
+    let mut i = 0;
+
+    while i < desc.len() {
+        let b = desc[i];
+        if b == 0xFE {
+            // Long item: [0xFE, bDataSize, bLongItemTag, data...]
+            if i + 2 >= desc.len() {
+                break;
+            }
+            let data_len = desc[i + 1] as usize;
+            i = i.saturating_add(3 + data_len);
+            continue;
+        }
+
+        let size = match b & 0x03 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let prefix = b & 0xFC;
+        match prefix {
+            // Global: Report ID
+            0x84 if size >= 1 && i + 1 < desc.len() => {
+                current_report_id = desc[i + 1];
+            }
+            // Main: Input
+            0x80 if !caps.input_ids.contains(&current_report_id) => {
+                caps.input_ids.push(current_report_id);
+            }
+            // Main: Output
+            0x90 if !caps.output_ids.contains(&current_report_id) => {
+                caps.output_ids.push(current_report_id);
+            }
+            // Main: Feature
+            0xB0 if !caps.feature_ids.contains(&current_report_id) => {
+                caps.feature_ids.push(current_report_id);
+            }
+            _ => {}
+        }
+
+        i = i.saturating_add(1 + size);
+    }
+
+    caps
+}
+
+/// Strip a `&col<hex>` collection token (e.g. `&col05`) from a lowercased Windows HID hardware ID.
+fn strip_windows_col_token(hw_id: &str) -> Option<String> {
+    let idx = hw_id.find("&col")?;
+    let after_prefix = &hw_id[idx + 4..];
+    let hex_len = after_prefix
+        .bytes()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    if hex_len == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(hw_id.len() - 4 - hex_len);
+    out.push_str(&hw_id[..idx]);
+    out.push_str(&after_prefix[hex_len..]);
+    Some(out)
+}
+
+/// Compute a grouping key that merges sibling Top-Level Collections belonging to the same
+/// physical USB HID interface while keeping multiple identical mice distinct.
+///
+/// - On Windows, `hidclass.sys` splits each Top-Level Collection into its own PDO path:
+///   `\\?\HID#VID_24AE&PID_1412&MI_01&Col05#8&12345678&0&0004#{4d1e55b2-...}`
+///   `\\?\HID#VID_24AE&PID_1412&MI_01&Col06#8&12345678&0&0005#{4d1e55b2-...}`
+///   `\\?\HID#VID_24AE&PID_1412&MI_01&Col09#8&12345678&0&0008#{4d1e55b2-...}`
+///   Stripping `&colXX` and the trailing `&NNNN` collection index yields one shared key per
+///   physical mouse interface.
+/// - On Linux (`/dev/hidrawN`) and macOS, sibling collections already share one path.
+fn hid_physical_group_key(pid: u16, path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.split('#');
+    if let (Some(_prefix), Some(hw_id), Some(instance_id)) =
+        (parts.next(), parts.next(), parts.next())
+        && let Some(base_hw_id) = strip_windows_col_token(hw_id)
+    {
+        let parent_inst = match instance_id.rfind('&') {
+            Some(pos) => &instance_id[..pos],
+            None => instance_id,
+        };
+        return format!("win:{pid:04x}:{base_hw_id}:{parent_inst}");
+    }
+    path.to_string()
+}
+
+#[derive(Debug, Clone)]
+struct EndpointGroup {
+    dev: DetectedDevice,
+    usage_rank: u8,
+    output_path: Option<String>,
+    feature_path: Option<String>,
+    telemetry_path: Option<String>,
+    fallback_path: Option<String>,
+    sibling_paths: Vec<String>,
+}
+
+impl EndpointGroup {
+    fn has_primary_output(&self) -> bool {
+        self.output_path.is_some()
+    }
+
+    fn finalize_primary_path(&mut self) {
+        if let Some(path) = self
+            .output_path
+            .as_ref()
+            .or(self.feature_path.as_ref())
+            .or(self.telemetry_path.as_ref())
+            .or(self.fallback_path.as_ref())
+        {
+            self.dev.path = path.clone();
+        }
+    }
+
+    fn push_sibling(&mut self, path: &str) {
+        if !self.sibling_paths.iter().any(|p| p == path) {
+            self.sibling_paths.push(path.to_string());
+        }
+    }
+}
+
+fn expected_report_ids(driver: DriverKind) -> (u8, Option<u8>, Option<u8>) {
+    match driver {
+        DriverKind::Nrf54L | DriverKind::Ch584 => (
+            REPORT_ID_COMMAND,
+            Some(REPORT_ID_FEATURE_ACK),
+            Some(REPORT_ID_TELEMETRY),
+        ),
+        DriverKind::Telink8273 => (
+            TELINK_BA_REPORT_ID,
+            Some(REPORT_ID_FEATURE_ACK),
+            Some(TELINK_8273_TELEMETRY_ID),
+        ),
+        DriverKind::Telink8373 => (
+            TELINK_BA_REPORT_ID,
+            Some(REPORT_ID_FEATURE_ACK),
+            Some(TELINK_8373_TELEMETRY_ID),
+        ),
+        DriverKind::Telink3228C => (VISION_AP_REPORT_ID, None, Some(VISION_AP_REPORT_ID)),
+    }
+}
+
+fn select_endpoint_indices(
+    driver: DriverKind,
+    entries: &[(&str, &ReportDescriptorCaps)],
+    preferred_output: Option<&str>,
+    preferred_feature: Option<&str>,
+    preferred_telemetry: Option<&str>,
+) -> (usize, Option<usize>, Option<usize>) {
+    let (expected_out, expected_feat, expected_in) = expected_report_ids(driver);
+
+    let out_idx = entries
+        .iter()
+        .position(|(_, caps)| caps.has_output(expected_out))
+        .or_else(|| {
+            preferred_output.and_then(|target| entries.iter().position(|(p, _)| *p == target))
+        })
+        .or_else(|| entries.iter().position(|(_, caps)| !caps.output_ids.is_empty()))
+        .unwrap_or(0);
+
+    let feat_idx = expected_feat.and_then(|feat_id| {
+        entries
+            .iter()
+            .position(|(_, caps)| caps.has_feature(feat_id))
+            .or_else(|| {
+                preferred_feature.and_then(|target| entries.iter().position(|(p, _)| *p == target))
+            })
+            .or_else(|| entries.iter().position(|(_, caps)| !caps.feature_ids.is_empty()))
+    });
+
+    let telem_idx = expected_in.and_then(|in_id| {
+        entries
+            .iter()
+            .position(|(_, caps)| caps.has_input(in_id))
+            .or_else(|| {
+                preferred_telemetry
+                    .and_then(|target| entries.iter().position(|(p, _)| *p == target))
+            })
+    });
+
+    (out_idx, feat_idx, telem_idx)
+}
+
+enum TelemetryHandle {
+    Separate(HidDevice),
+    SharedOutput,
+    SharedFeature,
+    Unsupported,
+}
+
 /// Active connection to any supported Rapoo mouse across all 5 `hub.rapoo.com` protocol families.
+///
+/// On Linux (`hidraw`) and macOS, Output (`0x06`/`0xBA`), Feature (`0x08`), and Input telemetry
+/// (`0x07`/`0xBB`/`0xBC`) share one interface handle (`output_dev`). On Windows (`hidclass.sys`),
+/// each Top-Level Collection (`0xFF00:0x000E`, `0xFF00:0x000F`, `0xFF00:0x0002`) has its own PDO
+/// handle, so we open and route each direction to its matching sibling collection.
 pub struct RapooDevice {
-    device: HidDevice,
+    output_dev: HidDevice,
+    feature_dev: Option<HidDevice>,
+    telemetry_dev: TelemetryHandle,
+    prefer_control_output: AtomicBool,
     spec: &'static MouseModelSpec,
     mode: ConnectionMode,
     pid: u16,
@@ -179,16 +418,12 @@ pub struct RapooDevice {
 }
 
 impl RapooDevice {
-    /// Enumerate all connected supported Rapoo mice (sorted: known first, wired first, then model & path).
-    pub fn enumerate(api: &mut HidApi) -> Result<Vec<DetectedDevice>, DeviceError> {
+    fn enumerate_groups(api: &mut HidApi) -> Result<Vec<EndpointGroup>, DeviceError> {
         api.refresh_devices()?;
 
-        struct RawCandidate {
-            dev: DetectedDevice,
-            usage_rank: u8,
-        }
-
-        let mut by_path: std::collections::HashMap<String, RawCandidate> =
+        let mut groups: std::collections::HashMap<String, EndpointGroup> =
+            std::collections::HashMap::new();
+        let mut extra_vendor_siblings: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
 
         for info in api.device_list() {
@@ -197,61 +432,182 @@ impl RapooDevice {
             }
             let pid = info.product_id();
             let path = info.path().to_string_lossy().into_owned();
+            let usage_page = info.usage_page();
+            let usage = info.usage();
+            let group_key = hid_physical_group_key(pid, &path);
 
-            let matched = if let Some((spec, mode)) = lookup_by_vid_pid(RAPOO_VID, pid) {
-                let usage_rank =
-                    if info.usage_page() == spec.usage_page && info.usage() == spec.usage {
-                        0
-                    } else if info.usage_page() == 0 && info.interface_number() == 1 {
-                        1
+            let (spec, mode, is_known, usage_rank) =
+                if let Some((spec, mode)) = lookup_by_vid_pid(RAPOO_VID, pid) {
+                    if spec.usage_page == VENDOR_USAGE_PAGE {
+                        if (usage_page == VENDOR_USAGE_PAGE
+                            && matches!(
+                                usage,
+                                VENDOR_USAGE_OUTPUT | VENDOR_USAGE_FEATURE | VENDOR_USAGE_CONFIG
+                            ))
+                            || (usage_page == spec.usage_page && usage == spec.usage)
+                        {
+                            (spec, mode, true, 0u8)
+                        } else if usage_page == VENDOR_USAGE_PAGE {
+                            extra_vendor_siblings
+                                .entry(group_key)
+                                .or_default()
+                                .push(path);
+                            continue;
+                        } else if usage_page == 0 && info.interface_number() == 1 {
+                            (spec, mode, true, 1u8)
+                        } else {
+                            continue;
+                        }
+                    } else if usage_page == spec.usage_page && usage == spec.usage {
+                        (spec, mode, true, 0u8)
+                    } else if usage_page == 0 && info.interface_number() == 1 {
+                        (spec, mode, true, 1u8)
                     } else {
                         continue;
+                    }
+                } else if usage_page == VENDOR_USAGE_PAGE
+                    && matches!(
+                        usage,
+                        VENDOR_USAGE_OUTPUT | VENDOR_USAGE_FEATURE | VENDOR_USAGE_CONFIG
+                    )
+                {
+                    let mode = if pid >= 0x4000 {
+                        ConnectionMode::Wired
+                    } else {
+                        ConnectionMode::Wireless
                     };
-                Some((spec, mode, true, usage_rank))
-            } else if info.usage_page() == VENDOR_USAGE_PAGE && info.usage() == VENDOR_USAGE_CONFIG
-            {
-                let mode = if pid >= 0x4000 {
-                    ConnectionMode::Wired
+                    (&GENERIC_NRF54L_SPEC, mode, false, 2u8)
                 } else {
-                    ConnectionMode::Wireless
+                    if usage_page == VENDOR_USAGE_PAGE {
+                        extra_vendor_siblings
+                            .entry(group_key)
+                            .or_default()
+                            .push(path);
+                    }
+                    continue;
                 };
-                Some((&GENERIC_NRF54L_SPEC, mode, false, 2))
-            } else {
-                None
-            };
 
-            if let Some((spec, mode, is_known, usage_rank)) = matched {
-                let replace = by_path
-                    .get(&path)
-                    .is_none_or(|existing| usage_rank < existing.usage_rank);
-                if replace {
-                    by_path.insert(
-                        path.clone(),
-                        RawCandidate {
-                            dev: DetectedDevice {
-                                path,
-                                spec,
-                                mode,
-                                pid,
-                                is_known,
-                            },
-                            usage_rank,
-                        },
-                    );
+            let entry = groups.entry(group_key).or_insert_with(|| EndpointGroup {
+                dev: DetectedDevice {
+                    path: path.clone(),
+                    spec,
+                    mode,
+                    pid,
+                    is_known,
+                },
+                usage_rank,
+                output_path: None,
+                feature_path: None,
+                telemetry_path: None,
+                fallback_path: None,
+                sibling_paths: Vec::new(),
+            });
+
+            if usage_rank < entry.usage_rank {
+                entry.usage_rank = usage_rank;
+                entry.dev.spec = spec;
+                entry.dev.mode = mode;
+                entry.dev.is_known = is_known;
+            }
+
+            entry.push_sibling(&path);
+
+            match spec.driver {
+                DriverKind::Nrf54L
+                | DriverKind::Ch584
+                | DriverKind::Telink8273
+                | DriverKind::Telink8373 => {
+                    if usage_page == VENDOR_USAGE_PAGE {
+                        match usage {
+                            VENDOR_USAGE_OUTPUT if entry.output_path.is_none() => {
+                                entry.output_path = Some(path.clone());
+                            }
+                            VENDOR_USAGE_FEATURE if entry.feature_path.is_none() => {
+                                entry.feature_path = Some(path.clone());
+                            }
+                            VENDOR_USAGE_CONFIG if entry.telemetry_path.is_none() => {
+                                entry.telemetry_path = Some(path.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if entry.fallback_path.is_none()
+                        && ((usage_page == spec.usage_page && usage == spec.usage)
+                            || (usage_page == 0 && info.interface_number() == 1))
+                    {
+                        entry.fallback_path = Some(path);
+                    }
+                }
+                DriverKind::Telink3228C => {
+                    if entry.output_path.is_none() {
+                        entry.output_path = Some(path.clone());
+                    }
+                    if entry.telemetry_path.is_none() {
+                        entry.telemetry_path = Some(path);
+                    }
                 }
             }
         }
 
-        let mut devices: Vec<RawCandidate> = by_path.into_values().collect();
-        devices.sort_by(|a, b| {
-            let ka = (!a.dev.is_known, a.dev.mode != ConnectionMode::Wired, a.usage_rank);
-            let kb = (!b.dev.is_known, b.dev.mode != ConnectionMode::Wired, b.usage_rank);
+        for (group_key, group) in &mut groups {
+            if let Some(extras) = extra_vendor_siblings.remove(group_key) {
+                for p in extras {
+                    group.push_sibling(&p);
+                }
+            }
+            group.finalize_primary_path();
+        }
+
+        let mut list: Vec<EndpointGroup> = groups.into_values().collect();
+        list.sort_by(|a, b| {
+            let ka = (
+                !a.dev.is_known,
+                a.dev.mode != ConnectionMode::Wired,
+                !a.has_primary_output(),
+                a.usage_rank,
+            );
+            let kb = (
+                !b.dev.is_known,
+                b.dev.mode != ConnectionMode::Wired,
+                !b.has_primary_output(),
+                b.usage_rank,
+            );
             ka.cmp(&kb)
                 .then_with(|| a.dev.spec.model.cmp(b.dev.spec.model))
                 .then_with(|| a.dev.path.cmp(&b.dev.path))
         });
 
-        Ok(devices.into_iter().map(|c| c.dev).collect())
+        Ok(list)
+    }
+
+    fn open_single_path(
+        api: &HidApi,
+        path: &str,
+        dev_info: &DetectedDevice,
+    ) -> Result<HidDevice, DeviceError> {
+        let c_path = CString::new(path).map_err(|_| DeviceError::NotFound)?;
+        api.open_path(&c_path).map_err(|err| {
+            if cfg!(target_os = "linux") {
+                let msg = err.to_string().to_lowercase();
+                if msg.contains("permission") || msg.contains("eacces") || msg.contains("access") {
+                    let known_spec = if dev_info.is_known {
+                        Some(dev_info.spec)
+                    } else {
+                        None
+                    };
+                    return DeviceError::PermissionBlocked(Box::new(
+                        PermissionBlockedDevice::from_spec_or_pid(known_spec, dev_info.pid),
+                    ));
+                }
+            }
+            DeviceError::Hid(err)
+        })
+    }
+
+    /// Enumerate all connected supported Rapoo mice (sorted: known first, wired first, then model & path).
+    pub fn enumerate(api: &mut HidApi) -> Result<Vec<DetectedDevice>, DeviceError> {
+        let groups = Self::enumerate_groups(api)?;
+        Ok(groups.into_iter().map(|g| g.dev).collect())
     }
 
     /// Discover and open a connected Rapoo mouse (preferring `preferred_path` if still attached).
@@ -259,47 +615,172 @@ impl RapooDevice {
         api: &mut HidApi,
         preferred_path: Option<&str>,
     ) -> Result<(Self, Vec<DetectedDevice>), DeviceError> {
-        let devices = Self::enumerate(api)?;
-        if devices.is_empty() {
+        let groups = Self::enumerate_groups(api)?;
+        if groups.is_empty() {
             if let Some(blocked) = detect_permission_blocked_mouse() {
                 return Err(DeviceError::PermissionBlocked(Box::new(blocked)));
             }
             return Err(DeviceError::NotFound);
         }
 
+        let devices: Vec<DetectedDevice> = groups.iter().map(|g| g.dev.clone()).collect();
         let selected = preferred_path
-            .and_then(|p| devices.iter().find(|d| d.path == p))
-            .unwrap_or(&devices[0])
+            .and_then(|p| groups.iter().find(|g| g.dev.path == p))
+            .unwrap_or(&groups[0])
             .clone();
 
-        let c_path = CString::new(selected.path.as_str()).map_err(|_| DeviceError::NotFound)?;
-        let device = api.open_path(&c_path).map_err(|err| {
-            let msg = err.to_string().to_lowercase();
-            if msg.contains("permission") || msg.contains("eacces") || msg.contains("access") {
-                let known_spec = if selected.is_known {
-                    Some(selected.spec)
-                } else {
-                    None
-                };
-                DeviceError::PermissionBlocked(Box::new(
-                    PermissionBlockedDevice::from_spec_or_pid(known_spec, selected.pid),
-                ))
-            } else {
-                DeviceError::Hid(err)
+        if selected.sibling_paths.len() <= 1 {
+            let output_dev = Self::open_single_path(api, &selected.dev.path, &selected.dev)?;
+            info!(
+                "Opened Rapoo {} ({:?}, driver={:?}, PID=0x{:04X}, path={})",
+                selected.dev.spec.model,
+                selected.dev.mode,
+                selected.dev.spec.driver,
+                selected.dev.pid,
+                selected.dev.path
+            );
+
+            let dev = Self {
+                output_dev,
+                feature_dev: None,
+                telemetry_dev: TelemetryHandle::SharedOutput,
+                prefer_control_output: AtomicBool::new(false),
+                spec: selected.dev.spec,
+                mode: selected.dev.mode,
+                pid: selected.dev.pid,
+                path: selected.dev.path,
+            };
+            return Ok((dev, devices));
+        }
+
+        // Split-TLC OS path (Windows): open all sibling vendor collections in this physical
+        // interface group, inspect their HID report descriptors, and bind each direction
+        // (Output, Feature, Telemetry Input) to the exact collection that owns its Report ID.
+        let mut ordered_paths: Vec<String> = Vec::new();
+        for candidate in [
+            selected.output_path.as_deref(),
+            selected.feature_path.as_deref(),
+            selected.telemetry_path.as_deref(),
+            selected.fallback_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !ordered_paths.iter().any(|p| p == candidate) {
+                ordered_paths.push(candidate.to_string());
             }
-        })?;
+        }
+        for sibling in &selected.sibling_paths {
+            if !ordered_paths.iter().any(|p| p == sibling) {
+                ordered_paths.push(sibling.clone());
+            }
+        }
+
+        struct OpenedEndpoint {
+            path: String,
+            handle: HidDevice,
+            caps: ReportDescriptorCaps,
+        }
+
+        let mut opened: Vec<Option<OpenedEndpoint>> = Vec::with_capacity(ordered_paths.len());
+        let mut first_err: Option<DeviceError> = None;
+
+        for p in &ordered_paths {
+            match Self::open_single_path(api, p, &selected.dev) {
+                Ok(handle) => {
+                    let mut desc_buf = [0u8; 4096];
+                    let caps = match handle.get_report_descriptor(&mut desc_buf) {
+                        Ok(n) if n > 0 => parse_report_descriptor_caps(&desc_buf[..n]),
+                        Ok(_) => ReportDescriptorCaps::default(),
+                        Err(err) => {
+                            debug!("get_report_descriptor failed for {p}: {err}");
+                            ReportDescriptorCaps::default()
+                        }
+                    };
+                    debug!(
+                        "Sibling collection {p}: in={:?}, out={:?}, feat={:?}",
+                        caps.input_ids, caps.output_ids, caps.feature_ids
+                    );
+                    opened.push(Some(OpenedEndpoint {
+                        path: p.clone(),
+                        handle,
+                        caps,
+                    }));
+                }
+                Err(err) => {
+                    debug!("Failed to open sibling collection {p}: {err}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if opened.is_empty() {
+            return Err(first_err.unwrap_or(DeviceError::NotFound));
+        }
+
+        let summary: Vec<(&str, &ReportDescriptorCaps)> = opened
+            .iter()
+            .filter_map(|ep| ep.as_ref().map(|e| (e.path.as_str(), &e.caps)))
+            .collect();
+        let (out_idx, feat_idx, telem_idx) = select_endpoint_indices(
+            selected.dev.spec.driver,
+            &summary,
+            selected.output_path.as_deref(),
+            selected.feature_path.as_deref(),
+            selected.telemetry_path.as_deref(),
+        );
+
+        let out_ep = opened[out_idx].take().expect("valid output index");
+        let out_path_log = out_ep.path;
+        let out_caps = out_ep.caps;
+
+        let (feature_dev, feat_path_log) = match feat_idx {
+            Some(fi) if fi != out_idx => {
+                let ep = opened[fi].take().expect("valid feature index");
+                let log_path = ep.path;
+                (Some(ep.handle), log_path)
+            }
+            _ => (None, out_path_log.clone()),
+        };
+
+        let (telemetry_dev, in_path_log) = match telem_idx {
+            Some(ti) if ti == out_idx => (TelemetryHandle::SharedOutput, out_path_log.clone()),
+            Some(ti) if feat_idx == Some(ti) => {
+                (TelemetryHandle::SharedFeature, feat_path_log.clone())
+            }
+            Some(ti) => {
+                let ep = opened[ti].take().expect("valid telemetry index");
+                let log_path = ep.path;
+                (TelemetryHandle::Separate(ep.handle), log_path)
+            }
+            None if out_caps.is_empty() || out_caps.has_any_input() => {
+                (TelemetryHandle::SharedOutput, out_path_log.clone())
+            }
+            None => (TelemetryHandle::Unsupported, "<none>".to_string()),
+        };
 
         info!(
-            "Opened Rapoo {} ({:?}, driver={:?}, PID=0x{:04X}, path={})",
-            selected.spec.model, selected.mode, selected.spec.driver, selected.pid, selected.path
+            "Opened Rapoo {} ({:?}, driver={:?}, PID=0x{:04X}, out={}, feat={}, in={})",
+            selected.dev.spec.model,
+            selected.dev.mode,
+            selected.dev.spec.driver,
+            selected.dev.pid,
+            out_path_log,
+            feat_path_log,
+            in_path_log
         );
 
         let dev = Self {
-            device,
-            spec: selected.spec,
-            mode: selected.mode,
-            pid: selected.pid,
-            path: selected.path,
+            output_dev: out_ep.handle,
+            feature_dev,
+            telemetry_dev,
+            prefer_control_output: AtomicBool::new(false),
+            spec: selected.dev.spec,
+            mode: selected.dev.mode,
+            pid: selected.dev.pid,
+            path: selected.dev.path,
         };
         Ok((dev, devices))
     }
@@ -326,6 +807,61 @@ impl RapooDevice {
         &self.path
     }
 
+    fn feature_device(&self) -> &HidDevice {
+        self.feature_dev.as_ref().unwrap_or(&self.output_dev)
+    }
+
+    fn telemetry_device(&self) -> Option<&HidDevice> {
+        match &self.telemetry_dev {
+            TelemetryHandle::Separate(dev) => Some(dev),
+            TelemetryHandle::SharedOutput => Some(&self.output_dev),
+            TelemetryHandle::SharedFeature => Some(self.feature_device()),
+            TelemetryHandle::Unsupported => None,
+        }
+    }
+
+    /// Send an Output Report, automatically falling back between Interrupt OUT (`write`) and
+    /// Control EP0 `SET_REPORT` (`send_output_report` / `HidD_SetOutputReport`) when a driver or
+    /// interface rejects one transport.
+    fn write_output_report(&self, report: &[u8]) -> Result<(), DeviceError> {
+        if self.prefer_control_output.load(Ordering::Relaxed) {
+            return match self.output_dev.send_output_report(report) {
+                Ok(()) => Ok(()),
+                Err(ctrl_err) => match self.output_dev.write(report) {
+                    Ok(_) => {
+                        self.prefer_control_output.store(false, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(write_err) => {
+                        warn!(
+                            "HID output report failed via send_output_report() ({ctrl_err}) and write() ({write_err})"
+                        );
+                        Err(DeviceError::Hid(ctrl_err))
+                    }
+                },
+            };
+        }
+
+        match self.output_dev.write(report) {
+            Ok(_) => Ok(()),
+            Err(write_err) => {
+                debug!("HID write() failed ({write_err}), retrying via send_output_report()");
+                match self.output_dev.send_output_report(report) {
+                    Ok(()) => {
+                        self.prefer_control_output.store(true, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(ctrl_err) => {
+                        warn!(
+                            "HID output report failed via write() ({write_err}) and send_output_report() ({ctrl_err})"
+                        );
+                        Err(DeviceError::Hid(write_err))
+                    }
+                }
+            }
+        }
+    }
+
     fn eeprom06_layout(&self) -> Eeprom06Layout {
         match self.spec.driver {
             DriverKind::Ch584 => Eeprom06Layout::CH584,
@@ -344,7 +880,7 @@ impl RapooDevice {
         expected_data_len: usize,
         poll_delay_ms: u64,
     ) -> Result<Vec<u8>, DeviceError> {
-        self.device.write(report)?;
+        self.write_output_report(report)?;
 
         let started = Instant::now();
         let mut last_err: Option<DeviceError> = None;
@@ -358,7 +894,7 @@ impl RapooDevice {
             let mut buf = [0u8; FEATURE_ACK_REPORT_LEN];
             buf[0] = REPORT_ID_FEATURE_ACK;
 
-            match self.device.get_feature_report(&mut buf) {
+            match self.feature_device().get_feature_report(&mut buf) {
                 Ok(n) if n > 0 => {
                     let payload = if buf[0] == REPORT_ID_FEATURE_ACK && n > 1 {
                         &buf[1..n]
@@ -454,12 +990,13 @@ impl RapooDevice {
         data: Option<&[u8]>,
     ) -> Result<Vec<u8>, DeviceError> {
         let frame = build_vision_ap_report(cmd, len, addr, data)?;
-        self.device.write(&frame)?;
+        self.write_output_report(&frame)?;
 
+        let read_dev = self.telemetry_device().unwrap_or(&self.output_dev);
         let deadline = Instant::now() + COMMAND_TIMEOUT;
         let mut buf = [0u8; 64];
         while Instant::now() < deadline {
-            let n = self.device.read_timeout(&mut buf, 120)?;
+            let n = read_dev.read_timeout(&mut buf, 120)?;
             if n < 8 || buf[0] != VISION_AP_REPORT_ID {
                 continue;
             }
@@ -521,8 +1058,13 @@ impl RapooDevice {
             return Ok(None);
         }
 
+        let Some(read_dev) = self.telemetry_device() else {
+            thread::sleep(Duration::from_millis(timeout_ms.max(0) as u64));
+            return Ok(None);
+        };
+
         let mut buf = [0u8; 64];
-        let n = self.device.read_timeout(&mut buf, timeout_ms)?;
+        let n = read_dev.read_timeout(&mut buf, timeout_ms)?;
         if n == 0 {
             return Ok(None);
         }
@@ -1671,5 +2213,103 @@ mod tests {
             DetectedDevice::display_labels(&twin),
             vec!["Rapoo VT3 (2.4G #1)", "Rapoo VT3 (2.4G #2)"]
         );
+    }
+
+    #[test]
+    fn windows_split_collections_group_per_physical_interface() {
+        let col_out = r"\\?\HID#VID_24AE&PID_1412&MI_01&Col05#8&12345678&0&0004#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let col_feat = r"\\?\hid#vid_24ae&pid_1412&mi_01&col06#8&12345678&0&0005#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let col_in = r"\\?\HID#VID_24AE&PID_1412&MI_01&Col09#8&12345678&0&0008#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let second_mouse = r"\\?\HID#VID_24AE&PID_1412&MI_01&Col05#8&abcdef01&0&0004#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let wired_mouse = r"\\?\HID#VID_24AE&PID_4612&MI_01&Col05#8&12345678&0&0004#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+
+        let k_out = hid_physical_group_key(0x1412, col_out);
+        let k_feat = hid_physical_group_key(0x1412, col_feat);
+        let k_in = hid_physical_group_key(0x1412, col_in);
+        let k_second = hid_physical_group_key(0x1412, second_mouse);
+        let k_wired = hid_physical_group_key(0x4612, wired_mouse);
+
+        assert_eq!(k_out, k_feat);
+        assert_eq!(k_out, k_in);
+        assert_ne!(k_out, k_second);
+        assert_ne!(k_out, k_wired);
+
+        // Linux hidraw paths remain unchanged
+        assert_eq!(hid_physical_group_key(0x1412, "/dev/hidraw6"), "/dev/hidraw6");
+    }
+
+    #[test]
+    fn report_descriptor_caps_detects_rapoo_report_ids() {
+        // Minimal standard HID descriptors matching Rapoo VT3 Gen 2 split collections:
+        // Collection A: Usage Page 0xFF00, Usage 0x0E, Report ID 0x06, Output (32B)
+        let desc_out: &[u8] = &[
+            0x06, 0x00, 0xFF, // Usage Page (Vendor 0xFF00)
+            0x09, 0x0E, // Usage (0x0E)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x06, // Report ID (0x06)
+            0x95, 0x20, // Report Count (32)
+            0x75, 0x08, // Report Size (8)
+            0x91, 0x02, // Output (Data,Var,Abs)
+            0xC0, // End Collection
+        ];
+        // Collection B: Usage Page 0xFF00, Usage 0x0F, Report ID 0x08, Feature (32B)
+        let desc_feat: &[u8] = &[
+            0x06, 0x00, 0xFF, 0x09, 0x0F, 0xA1, 0x01, 0x85, 0x08, 0x95, 0x20, 0x75, 0x08, 0xB1,
+            0x02, 0xC0,
+        ];
+        // Collection C: Usage Page 0xFF00, Usage 0x02, Report ID 0x07, Input (18B)
+        let desc_in: &[u8] = &[
+            0x06, 0x00, 0xFF, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x07, 0x95, 0x12, 0x75, 0x08, 0x81,
+            0x02, 0xC0,
+        ];
+
+        let caps_out = parse_report_descriptor_caps(desc_out);
+        assert!(caps_out.has_output(0x06));
+        assert!(!caps_out.has_feature(0x08));
+        assert!(!caps_out.has_any_input());
+
+        let caps_feat = parse_report_descriptor_caps(desc_feat);
+        assert!(caps_feat.has_feature(0x08));
+        assert!(!caps_feat.has_output(0x06));
+        assert!(!caps_feat.has_any_input());
+
+        let caps_in = parse_report_descriptor_caps(desc_in);
+        assert!(caps_in.has_input(0x07));
+        assert!(caps_in.has_any_input());
+        assert!(!caps_in.has_output(0x06));
+
+        let entries = [
+            ("col_in", &caps_in),
+            ("col_feat", &caps_feat),
+            ("col_out", &caps_out),
+        ];
+        let (out_i, feat_i, in_i) = select_endpoint_indices(
+            DriverKind::Nrf54L,
+            &entries,
+            Some("col_out"),
+            Some("col_feat"),
+            Some("col_in"),
+        );
+        assert_eq!(out_i, 2);
+        assert_eq!(feat_i, Some(1));
+        assert_eq!(in_i, Some(0));
+
+        // Even when descriptors are empty (reconstruction unavailable), usage hints still route correctly.
+        let empty = ReportDescriptorCaps::default();
+        let fallback_entries = [
+            ("col_in", &empty),
+            ("col_feat", &empty),
+            ("col_out", &empty),
+        ];
+        let (out_f, feat_f, in_f) = select_endpoint_indices(
+            DriverKind::Nrf54L,
+            &fallback_entries,
+            Some("col_out"),
+            Some("col_feat"),
+            Some("col_in"),
+        );
+        assert_eq!(out_f, 2);
+        assert_eq!(feat_f, Some(1));
+        assert_eq!(in_f, Some(0));
     }
 }

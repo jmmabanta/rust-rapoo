@@ -125,10 +125,7 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                                 err
                             );
                             let _ = evt_tx.send(DeviceEvent::Disconnected {
-                                reason: Some(format!(
-                                    "Rapoo {} asleep or unreachable: {err}",
-                                    dev.spec().model
-                                )),
+                                reason: Some(format!("Rapoo mouse asleep or unreachable: {err}")),
                                 devices: available_devices.clone(),
                             });
                         }
