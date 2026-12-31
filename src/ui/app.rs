@@ -369,9 +369,9 @@ impl RapooApp {
     }
 
     fn copy_text_to_clipboard(&mut self, text: String, notice: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         #[cfg(target_os = "linux")]
-        cx.write_to_primary(ClipboardItem::new_string(text));
+        cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.manual_cmd_copied_until = Some(Instant::now() + Duration::from_secs(2));
         self.status_notice = Some(notice.to_string());
         cx.notify();

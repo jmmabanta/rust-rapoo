@@ -29,6 +29,7 @@ jobs:
             curl \
             file \
             git \
+            squashfs-tools \
             build-essential \
             pkg-config \
             libhidapi-dev \
