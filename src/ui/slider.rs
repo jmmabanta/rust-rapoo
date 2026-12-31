@@ -168,21 +168,22 @@ pub fn render_slider(
         }
     }
 
+    // Solid circular thumb rendered as a sibling *after* `rail` so the rail's border/fill
+    // never paints over or shows through the handle.
     let thumb_size = if is_dragging { 18.0 } else { 16.0 };
     let thumb = div()
         .absolute()
         .left(relative(ratio))
-        .top(px((8.0 - thumb_size) / 2.0))
+        .top(px((28.0 - thumb_size) / 2.0))
         .size(px(thumb_size))
         .ml(px(-thumb_size / 2.0))
         .rounded_full()
-        .bg(rgb(0xFFFFFF))
-        .border_2()
-        .border_color(if is_dragging {
-            Theme::charging()
+        .bg(if is_dragging {
+            rgb(0xFFFFFF)
         } else {
-            Theme::accent()
-        });
+            rgb(0xF1F5F9)
+        })
+        .shadow_sm();
 
     let bounds_tracker = canvas(
         move |bounds, _window, _cx| {
@@ -209,7 +210,8 @@ pub fn render_slider(
             }),
         )
         .child(bounds_tracker)
-        .child(rail.child(thumb));
+        .child(rail)
+        .child(thumb);
 
     let mut labels_row = div()
         .flex()
