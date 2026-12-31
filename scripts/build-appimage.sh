@@ -6,6 +6,7 @@ APP_NAME="rust-rapoo"
 BIN_PATH="${1:-$ROOT_DIR/target/release/$APP_NAME}"
 OUT_DIR="${2:-$ROOT_DIR/dist}"
 ARCH="$(uname -m)"
+URUNTIME_VERSION="v0.8.5"
 
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Error: release binary not found or not executable at $BIN_PATH" >&2
@@ -58,11 +59,25 @@ if [[ ! -x "$APPIMAGETOOL" ]]; then
   chmod +x "$APPIMAGETOOL"
 fi
 
+# Use uruntime (FUSE 3 / fusermount3 + automatic no-FUSE fallback) so users never need legacy FUSE 2.
+RUNTIME_FILE="${URUNTIME_FILE:-$WORK_DIR/uruntime-appimage-squashfs-lite-${ARCH}}"
+if [[ ! -f "$RUNTIME_FILE" ]]; then
+  echo "Downloading FUSE 3 uruntime (${URUNTIME_VERSION}) for ${ARCH}..."
+  curl -fsSL \
+    "https://github.com/VHSgunzo/uruntime/releases/download/${URUNTIME_VERSION}/uruntime-appimage-squashfs-lite-${ARCH}" \
+    -o "$RUNTIME_FILE"
+fi
+
 mkdir -p "$OUT_DIR"
 OUT_FILE="$OUT_DIR/${APP_NAME}-${ARCH}.AppImage"
 
-# Use --appimage-extract-and-run so packaging works without FUSE (containers & CI).
-ARCH="$ARCH" "$APPIMAGETOOL" --appimage-extract-and-run --no-appstream "$APPDIR" "$OUT_FILE"
+# Use --appimage-extract-and-run so packaging itself works without FUSE (containers & CI).
+ARCH="$ARCH" "$APPIMAGETOOL" \
+  --appimage-extract-and-run \
+  --no-appstream \
+  --runtime-file "$RUNTIME_FILE" \
+  "$APPDIR" \
+  "$OUT_FILE"
 chmod +x "$OUT_FILE"
 
-echo "Built AppImage: $OUT_FILE"
+echo "Built FUSE 3 AppImage: $OUT_FILE"

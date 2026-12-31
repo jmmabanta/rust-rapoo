@@ -15,15 +15,21 @@ env:
 jobs:
   build-linux-appimage:
     name: Linux AppImage (x86_64)
-    runs-on: ubuntu-22.04
+    # Run on evergreen ubuntu-latest while compiling inside ubuntu:22.04 so the
+    # AppImage links against glibc 2.35 and runs across older LTS and rolling distros.
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Install Linux build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            file \
+            git \
+            build-essential \
             pkg-config \
             libhidapi-dev \
             libudev-dev \
@@ -33,8 +39,10 @@ jobs:
             libxcb1-dev \
             libfontconfig1-dev \
             libvulkan-dev \
-            libssl-dev \
-            file
+            libssl-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,7 +60,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package AppImage
+      - name: Package FUSE 3 AppImage
         run: ./scripts/build-appimage.sh target/release/rust-rapoo dist
 
       - name: Upload Linux AppImage artifact
