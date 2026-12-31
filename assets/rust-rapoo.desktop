@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rapoo Mouse Configurator
+Comment=Configure Rapoo gaming and office mice directly in onboard firmware
+Exec=rust-rapoo
+Icon=rust-rapoo
+Categories=Settings;HardwareSettings;
+Terminal=false
+StartupWMClass=rust-rapoo

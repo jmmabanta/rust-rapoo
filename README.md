@@ -31,6 +31,19 @@ Supports all **93 Rapoo mouse models** from `hub.rapoo.com` (plus a safe generic
   - Key press & release debounce (`0–32 ms`) and wireless auto-sleep presets (`2–120 min` or Off)
 - **Button Mapping**: Dynamically adapts to each model's 8–11 programmable buttons (including horizontal thumb wheels on MT-series mice), supporting Mouse actions, DPI/Device functions, Media keys, Keyboard keys/shortcuts, Disable, and Restore Defaults (with Left-Click safety lock).
 
+## Releases (Linux AppImage & Windows Portable EXE)
+
+Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [.github/workflows/release.yml](.github/workflows/release.yml), which builds and publishes:
+- **Linux**: `rust-rapoo-x86_64.AppImage`
+- **Windows**: `rust-rapoo-windows-x86_64.exe` (single-file portable executable, no installer)
+- **Checksums**: `SHA256SUMS.txt`
+
+You can also package the Linux AppImage locally after `cargo build --release`:
+```bash
+./scripts/build-appimage.sh
+./dist/rust-rapoo-x86_64.AppImage
+```
+
 ## Linux Setup
 
 1. Build using the included **Dev Container** (`.devcontainer/devcontainer.json`, based on `mcr.microsoft.com/devcontainers/rust:latest`) or directly on a host with Rust installed:
