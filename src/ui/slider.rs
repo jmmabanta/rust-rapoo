@@ -5,7 +5,8 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::protocol::{DPI_MAX, DPI_MIN, SENSOR_ANGLE_MAX, SENSOR_ANGLE_MIN, clamp_dpi};
+use crate::protocol::catalog::MouseModelSpec;
+use crate::protocol::{SENSOR_ANGLE_MAX, SENSOR_ANGLE_MIN, clamp_dpi_for};
 use crate::ui::app::RapooApp;
 use crate::ui::theme::Theme;
 
@@ -43,13 +44,14 @@ pub fn ratio_from_x(bounds: Bounds<Pixels>, mouse_x: Pixels) -> f32 {
     ((f32::from(mouse_x) - f32::from(bounds.origin.x)) / width).clamp(0.0, 1.0)
 }
 
-/// Map a normalized `[0.0, 1.0]` slider ratio to a discrete snapped hardware value.
-pub fn value_from_ratio(kind: SliderKind, ratio: f32) -> i32 {
+/// Map a normalized `[0.0, 1.0]` slider ratio to a discrete snapped hardware value for `spec`.
+pub fn value_from_ratio(kind: SliderKind, ratio: f32, spec: &MouseModelSpec) -> i32 {
     let r = ratio.clamp(0.0, 1.0);
     match kind {
         SliderKind::DpiX | SliderKind::DpiY => {
-            let raw = (DPI_MIN as f32 + r * (DPI_MAX - DPI_MIN) as f32).round() as u16;
-            clamp_dpi(raw) as i32
+            let raw = (spec.dpi_min as f32 + r * (spec.dpi_max - spec.dpi_min) as f32).round()
+                as u16;
+            clamp_dpi_for(raw, spec.dpi_min, spec.dpi_max, spec.dpi_step) as i32
         }
         SliderKind::SensorAngle => {
             let span = (SENSOR_ANGLE_MAX - SENSOR_ANGLE_MIN) as f32;
@@ -61,11 +63,12 @@ pub fn value_from_ratio(kind: SliderKind, ratio: f32) -> i32 {
     }
 }
 
-/// Map a discrete hardware value back to a normalized `[0.0, 1.0]` thumb position.
-pub fn ratio_from_value(kind: SliderKind, value: i32) -> f32 {
+/// Map a discrete hardware value back to a normalized `[0.0, 1.0]` thumb position for `spec`.
+pub fn ratio_from_value(kind: SliderKind, value: i32, spec: &MouseModelSpec) -> f32 {
     match kind {
         SliderKind::DpiX | SliderKind::DpiY => {
-            ((value - DPI_MIN as i32) as f32 / (DPI_MAX - DPI_MIN) as f32).clamp(0.0, 1.0)
+            let span = (spec.dpi_max.saturating_sub(spec.dpi_min)).max(1) as f32;
+            ((value - spec.dpi_min as i32) as f32 / span).clamp(0.0, 1.0)
         }
         SliderKind::SensorAngle => ((value - SENSOR_ANGLE_MIN as i32) as f32
             / (SENSOR_ANGLE_MAX - SENSOR_ANGLE_MIN) as f32)
@@ -80,16 +83,15 @@ pub fn render_slider(
     id: impl Into<ElementId>,
     kind: SliderKind,
     value: i32,
+    spec: &'static MouseModelSpec,
     mode: SliderMode,
     discrete_ticks: Option<usize>,
-    scale_labels: &[&'static str],
+    scale_labels: &[String],
     app: &RapooApp,
     cx: &mut Context<RapooApp>,
 ) -> Div {
-    let ratio = ratio_from_value(kind, value);
-    let is_dragging = app
-        .active_drag
-        .is_some_and(|drag| drag.kind == kind);
+    let ratio = ratio_from_value(kind, value, spec);
+    let is_dragging = app.active_drag.is_some_and(|drag| drag.kind == kind);
     let bounds_map = app.slider_bounds.clone();
 
     let mut rail = div()
@@ -101,7 +103,6 @@ pub fn render_slider(
         .border_1()
         .border_color(Theme::border());
 
-    // Fill segment
     match mode {
         SliderMode::Standard => {
             rail = rail.child(
@@ -120,7 +121,6 @@ pub fn render_slider(
             let width = (ratio - 0.5).abs();
             rail = rail
                 .child(
-                    // Center 0° reference tick
                     div()
                         .absolute()
                         .left(relative(0.5))
@@ -145,7 +145,6 @@ pub fn render_slider(
         }
     }
 
-    // Optional discrete tick markers along the rail (e.g., 11 steps for LOD 1.0–2.0 mm)
     if let Some(count) = discrete_ticks
         && count >= 2
     {
@@ -169,7 +168,6 @@ pub fn render_slider(
         }
     }
 
-    // Draggable circular thumb
     let thumb_size = if is_dragging { 18.0 } else { 16.0 };
     let thumb = div()
         .absolute()
@@ -186,7 +184,6 @@ pub fn render_slider(
             Theme::accent()
         });
 
-    // Invisible canvas overlay to record exact track bounds each frame for accurate mouse-to-value math.
     let bounds_tracker = canvas(
         move |bounds, _window, _cx| {
             bounds_map.borrow_mut().insert(kind, bounds);
@@ -220,8 +217,8 @@ pub fn render_slider(
         .justify_between()
         .text_xs()
         .text_color(Theme::text_muted());
-    for &lbl in scale_labels {
-        labels_row = labels_row.child(lbl);
+    for lbl in scale_labels {
+        labels_row = labels_row.child(lbl.clone());
     }
 
     div()

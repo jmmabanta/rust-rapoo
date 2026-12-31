@@ -1,16 +1,13 @@
+pub mod catalog;
 pub mod codec;
 pub mod keycodes;
 
 use std::fmt;
 
+use self::catalog::MouseModelSpec;
+
 /// Rapoo USB Vendor ID.
 pub const RAPOO_VID: u16 = 0x24AE;
-
-/// Rapoo VT3 Gen 2 2.4 GHz wireless receiver Product ID.
-pub const VT3_GEN2_PID_WIRELESS: u16 = 0x1412;
-
-/// Rapoo VT3 Gen 2 direct wired USB-C Product ID.
-pub const VT3_GEN2_PID_WIRED: u16 = 0x4612;
 
 /// Vendor-defined HID Usage Page used for VT_nrf54L configuration & telemetry.
 pub const VENDOR_USAGE_PAGE: u16 = 0xFF00;
@@ -36,13 +33,8 @@ pub const CMD_WRITE_EEPROM: u8 = 0xA5;
 pub const ACK_OK: u8 = 0x01;
 pub const ACK_BUSY: u8 = 0x02;
 
-/// Hardware limits for VT3 Gen 2 (PAW3398 + nRF54L15).
-pub const DPI_MIN: u16 = 50;
-pub const DPI_MAX: u16 = 26_000;
-pub const DPI_STEP: u16 = 50;
 pub const DPI_MAX_STAGES: usize = 7;
 
-pub const PROFILE_SLOT_COUNT: usize = 8;
 pub const SENSOR_ANGLE_MIN: i8 = -30;
 pub const SENSOR_ANGLE_MAX: i8 = 30;
 pub const DEBOUNCE_MAX_MS: u8 = 32;
@@ -56,74 +48,30 @@ pub const ADDR_CONFIG_CURRENT: u32 = 0x0000_010C; // [12, 1, 0, 0]
 /// Global EEPROM address for Wireless Communication Protocol (`0` = Turbo, `2` = Initial).
 pub const ADDR_RF_PROTOCOL: u32 = 0x0000_0060; // [96, 0, 0, 0]
 
-/// Base EEPROM address for each of the 8 onboard profile slots.
+#[cfg(test)]
 pub const fn slot_base(slot: u8) -> u32 {
-    let clamped = if slot as usize >= PROFILE_SLOT_COUNT {
-        0
-    } else {
-        slot as u32
-    };
+    let clamped = if slot >= 8 { 0 } else { slot as u32 };
     1536 + clamped * 1024
 }
 
+#[cfg(test)]
 pub const fn addr_button(slot: u8, button_index: u8) -> u32 {
     slot_base(slot) + (button_index as u32) * 4
 }
 
+#[cfg(test)]
 pub const fn addr_polling_rate(slot: u8) -> u32 {
     slot_base(slot) + 640
 }
 
-pub const fn addr_silent_height(slot: u8) -> u32 {
-    slot_base(slot) + 644
-}
-
-pub const fn addr_motion_sync(slot: u8) -> u32 {
-    slot_base(slot) + 645
-}
-
+#[cfg(test)]
 pub const fn addr_dpi_x_list(slot: u8) -> u32 {
     slot_base(slot) + 648
 }
 
-pub const fn addr_dpi_enable_gear(slot: u8) -> u32 {
-    slot_base(slot) + 662
-}
-
-pub const fn addr_dpi_cur(slot: u8) -> u32 {
-    slot_base(slot) + 664
-}
-
-pub const fn addr_debounce_press(slot: u8) -> u32 {
-    slot_base(slot) + 704
-}
-
-pub const fn addr_debounce_release(slot: u8) -> u32 {
-    slot_base(slot) + 705
-}
-
-pub const fn addr_sleep_time(slot: u8) -> u32 {
-    slot_base(slot) + 706
-}
-
-pub const fn addr_linear_ripple(slot: u8) -> u32 {
-    slot_base(slot) + 707
-}
-
-pub const fn addr_sensor_angle(slot: u8) -> u32 {
-    slot_base(slot) + 708
-}
-
-pub const fn addr_dpi_y_list(slot: u8) -> u32 {
-    slot_base(slot) + 712
-}
-
+#[cfg(test)]
 pub const fn addr_rf_strategy(slot: u8) -> u32 {
     slot_base(slot) + 728
-}
-
-pub const fn addr_config_name(slot: u8) -> u32 {
-    slot_base(slot) + 1004
 }
 
 /// Active transport mode of the VT3 Gen 2.
@@ -134,14 +82,6 @@ pub enum ConnectionMode {
 }
 
 impl ConnectionMode {
-    pub fn from_pid(pid: u16) -> Option<Self> {
-        match pid {
-            VT3_GEN2_PID_WIRELESS => Some(Self::Wireless),
-            VT3_GEN2_PID_WIRED => Some(Self::Wired),
-            _ => None,
-        }
-    }
-
     /// Routing byte placed in byte 0 of Report ID `0x06` commands.
     pub const fn command_routing_byte(self) -> u8 {
         match self {
@@ -179,6 +119,7 @@ pub enum PollingRate {
 }
 
 impl PollingRate {
+    #[cfg(test)]
     pub const ALL: [Self; 7] = [
         Self::Hz125,
         Self::Hz250,
@@ -210,6 +151,52 @@ impl PollingRate {
             132 => Some(Self::Hz2000),
             130 => Some(Self::Hz4000),
             129 => Some(Self::Hz8000),
+            _ => None,
+        }
+    }
+
+    /// CH584 driver polling rate encoding (`0..=3`).
+    pub const fn to_ch584(self) -> u8 {
+        match self {
+            Self::Hz125 => 0,
+            Self::Hz250 => 1,
+            Self::Hz500 => 2,
+            Self::Hz1000 | Self::Hz2000 | Self::Hz4000 | Self::Hz8000 => 3,
+        }
+    }
+
+    pub const fn from_ch584(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Hz125),
+            1 => Some(Self::Hz250),
+            2 => Some(Self::Hz500),
+            3 => Some(Self::Hz1000),
+            _ => None,
+        }
+    }
+
+    /// Telink 3228C Vision AP polling rate slot (`0..=6`).
+    pub const fn to_3228c(self) -> u8 {
+        match self {
+            Self::Hz125 => 0,
+            Self::Hz250 => 1,
+            Self::Hz500 => 2,
+            Self::Hz1000 => 3,
+            Self::Hz2000 => 4,
+            Self::Hz4000 => 5,
+            Self::Hz8000 => 6,
+        }
+    }
+
+    pub const fn from_3228c(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Hz125),
+            1 => Some(Self::Hz250),
+            2 => Some(Self::Hz500),
+            3 => Some(Self::Hz1000),
+            4 => Some(Self::Hz2000),
+            5 => Some(Self::Hz4000),
+            6 => Some(Self::Hz8000),
             _ => None,
         }
     }
@@ -255,11 +242,21 @@ impl fmt::Display for PollingRate {
     }
 }
 
-/// Clamp and snap a DPI value to valid PAW3398 bounds (50..=26000, step 50).
+/// Clamp and snap a DPI value to arbitrary sensor bounds `(min, max, step)`.
+pub fn clamp_dpi_for(val: u16, min: u16, max: u16, step: u16) -> u16 {
+    let clamped = val.clamp(min, max);
+    if step <= 1 {
+        return clamped;
+    }
+    let offset = clamped.saturating_sub(min);
+    let snapped = min.saturating_add(((offset + step / 2) / step) * step);
+    snapped.clamp(min, max)
+}
+
+/// Clamp and snap a DPI value to default PAW3398 bounds (50..=26000, step 50).
+#[cfg(test)]
 pub fn clamp_dpi(val: u16) -> u16 {
-    let clamped = val.clamp(DPI_MIN, DPI_MAX);
-    let rounded = ((clamped + DPI_STEP / 2) / DPI_STEP) * DPI_STEP;
-    rounded.clamp(DPI_MIN, DPI_MAX)
+    clamp_dpi_for(val, 50, 26_000, 50)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,13 +418,13 @@ impl Default for PerformanceConfig {
 }
 
 impl PerformanceConfig {
-    pub fn lod_mm(&self) -> f32 {
+    pub fn lod_mm_for(&self, min_tenths: u8) -> f32 {
         let clamped = self.lod_step.clamp(1, 11);
-        1.0 + (clamped - 1) as f32 * 0.1
+        (min_tenths as f32 + (clamped - 1) as f32) / 10.0
     }
 }
 
-/// All 10 programmable physical buttons on the Rapoo VT3 Gen 2.
+/// All programmable physical buttons across Rapoo mice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PhysicalButton {
     Left,
@@ -437,25 +434,14 @@ pub enum PhysicalButton {
     DpiMinus,
     Forward,
     Back,
+    ScrollLeft,
+    ScrollRight,
     ScrollUp,
     ScrollDown,
     DiyBottom,
 }
 
 impl PhysicalButton {
-    pub const ALL: [Self; 10] = [
-        Self::Left,
-        Self::Right,
-        Self::Middle,
-        Self::Forward,
-        Self::Back,
-        Self::DpiPlus,
-        Self::DpiMinus,
-        Self::ScrollUp,
-        Self::ScrollDown,
-        Self::DiyBottom,
-    ];
-
     /// Firmware EEPROM slot index (`MOUSE_KEY_LIST[slot][index]`).
     pub const fn hardware_index(self) -> u8 {
         match self {
@@ -466,6 +452,8 @@ impl PhysicalButton {
             Self::DpiMinus => 4,
             Self::Forward => 5,
             Self::Back => 6,
+            Self::ScrollLeft => 7,
+            Self::ScrollRight => 8,
             Self::ScrollUp => 9,
             Self::ScrollDown => 10,
             Self::DiyBottom => 13,
@@ -481,6 +469,8 @@ impl PhysicalButton {
             Self::DpiMinus => "DPI -",
             Self::Forward => "Side Forward",
             Self::Back => "Side Back",
+            Self::ScrollLeft => "Thumb Wheel Left",
+            Self::ScrollRight => "Thumb Wheel Right",
             Self::ScrollUp => "Scroll Up",
             Self::ScrollDown => "Scroll Down",
             Self::DiyBottom => "Bottom DIY",
@@ -492,7 +482,7 @@ impl PhysicalButton {
             Self::Left | Self::Right | Self::Middle => "Primary",
             Self::Forward | Self::Back => "Side",
             Self::DpiPlus | Self::DpiMinus => "Top",
-            Self::ScrollUp | Self::ScrollDown => "Wheel",
+            Self::ScrollUp | Self::ScrollDown | Self::ScrollLeft | Self::ScrollRight => "Wheel",
             Self::DiyBottom => "Base",
         }
     }
@@ -521,6 +511,12 @@ impl PhysicalButton {
             Self::Back => ButtonAction::Mouse {
                 mask: MouseButtonMask::BACK,
                 double_click: false,
+            },
+            Self::ScrollLeft => ButtonAction::HorizontalWheel {
+                direction: WheelDirection::UpOrLeft,
+            },
+            Self::ScrollRight => ButtonAction::HorizontalWheel {
+                direction: WheelDirection::DownOrRight,
             },
             Self::ScrollUp => ButtonAction::Default,
             Self::ScrollDown => ButtonAction::Default,
@@ -809,14 +805,16 @@ pub struct ProfileSlotInfo {
     pub name: String,
 }
 
-/// Complete state of a connected VT3 Gen 2 mouse.
+/// Complete state of a connected Rapoo mouse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSnapshot {
+    pub spec: &'static MouseModelSpec,
+    pub pid: u16,
     pub connection_mode: ConnectionMode,
     pub active_profile: u8,
     pub profiles: Vec<ProfileSlotInfo>,
     pub dpi: DpiConfig,
     pub performance: PerformanceConfig,
-    pub buttons: [(PhysicalButton, ButtonAction); 10],
+    pub buttons: Vec<(PhysicalButton, ButtonAction)>,
     pub telemetry: Option<TelemetrySnapshot>,
 }

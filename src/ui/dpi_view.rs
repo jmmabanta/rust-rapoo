@@ -2,19 +2,23 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::device::worker::DeviceCommand;
-use crate::protocol::{DPI_MAX_STAGES, DeviceSnapshot, clamp_dpi};
+use crate::protocol::catalog::MouseModelSpec;
+use crate::protocol::{DPI_MAX_STAGES, DeviceSnapshot, clamp_dpi_for};
 use crate::ui::app::RapooApp;
 use crate::ui::slider::{SliderKind, SliderMode, render_slider};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::{card, pill_button, section_title, toggle_row};
 
-const DPI_PRESETS: [u16; 9] = [400, 800, 1200, 1600, 2400, 3200, 6400, 12000, 26000];
+const ALL_DPI_PRESETS: [u16; 11] = [
+    400, 800, 1200, 1600, 2400, 3200, 6400, 12000, 26000, 45000, 60000,
+];
 
 pub fn render_dpi_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<RapooApp>) -> Div {
+    let spec = snap.spec;
     let dpi = &snap.dpi;
     let active_idx = (dpi.active_stage as usize).min(DPI_MAX_STAGES - 1);
     let active_stage = dpi.stages[active_idx];
-    let split_xy = app.independent_xy || active_stage.independent_xy();
+    let split_xy = spec.independent_xy && (app.independent_xy || active_stage.independent_xy());
 
     let display_x = app.slider_preview_or(SliderKind::DpiX, active_stage.x as i32) as u16;
     let display_y = if split_xy {
@@ -60,7 +64,7 @@ pub fn render_dpi_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<R
         } else {
             (stage.x, stage.y)
         };
-        let value_text = if card_x != card_y {
+        let value_text = if spec.independent_xy && card_x != card_y {
             format!("{card_x} / {card_y}")
         } else {
             format!("{card_x}")
@@ -149,7 +153,10 @@ pub fn render_dpi_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<R
                 .justify_between()
                 .child(section_title(
                     format!("Edit Stage {} Sensitivity", active_idx + 1),
-                    "Drag the slider or click a preset (50 – 26,000 DPI in 50 DPI hardware steps)",
+                    format!(
+                        "Drag the slider or click a preset ({} – {} DPI, {} DPI step)",
+                        spec.dpi_min, spec.dpi_max, spec.dpi_step
+                    ),
                 ))
                 .child(
                     div()
@@ -169,28 +176,30 @@ pub fn render_dpi_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<R
                         }),
                 ),
         )
-        .child(toggle_row(
-            "dpi-independent-xy",
-            "Independent X / Y DPI",
-            "Set horizontal (X) and vertical (Y) sensitivity separately in mouse hardware",
-            split_xy,
-            cx.listener(move |this, _ev, _win, cx| {
-                let next = !split_xy;
-                this.independent_xy = next;
-                if !next {
-                    this.send_command(
-                        DeviceCommand::SetDpiStage {
-                            stage: active_idx as u8,
-                            x: active_stage.x,
-                            y: active_stage.x,
-                        },
-                        cx,
-                    );
-                } else {
-                    cx.notify();
-                }
-            }),
-        ))
+        .when(spec.independent_xy, |this| {
+            this.child(toggle_row(
+                "dpi-independent-xy",
+                "Independent X / Y DPI",
+                "Set horizontal (X) and vertical (Y) sensitivity separately in mouse hardware",
+                split_xy,
+                cx.listener(move |this, _ev, _win, cx| {
+                    let next = !split_xy;
+                    this.independent_xy = next;
+                    if !next {
+                        this.send_command(
+                            DeviceCommand::SetDpiStage {
+                                stage: active_idx as u8,
+                                x: active_stage.x,
+                                y: active_stage.x,
+                            },
+                            cx,
+                        );
+                    } else {
+                        cx.notify();
+                    }
+                }),
+            ))
+        })
         .child(render_dpi_axis_editor(
             if split_xy { "X-Axis DPI" } else { "DPI Value" },
             SliderKind::DpiX,
@@ -199,6 +208,7 @@ pub fn render_dpi_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<R
             active_stage.x,
             active_stage.y,
             split_xy,
+            spec,
             app,
             cx,
         ));
@@ -212,6 +222,7 @@ pub fn render_dpi_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<R
             active_stage.x,
             active_stage.y,
             true,
+            spec,
             app,
             cx,
         ));
@@ -260,13 +271,14 @@ fn render_dpi_axis_editor(
     cur_x: u16,
     cur_y: u16,
     split_xy: bool,
+    spec: &'static MouseModelSpec,
     app: &RapooApp,
     cx: &mut Context<RapooApp>,
 ) -> Div {
     let axis_tag = if kind == SliderKind::DpiX { "x" } else { "y" };
 
     let make_target = move |new_val: u16| -> (u16, u16) {
-        let snapped = clamp_dpi(new_val);
+        let snapped = clamp_dpi_for(new_val, spec.dpi_min, spec.dpi_max, spec.dpi_step);
         if !split_xy {
             (snapped, snapped)
         } else if kind == SliderKind::DpiX {
@@ -276,8 +288,17 @@ fn render_dpi_axis_editor(
         }
     };
 
+    let mut presets: Vec<u16> = ALL_DPI_PRESETS
+        .iter()
+        .copied()
+        .filter(|&p| p >= spec.dpi_min && p <= spec.dpi_max)
+        .collect();
+    if presets.last().copied() != Some(spec.dpi_max) {
+        presets.push(spec.dpi_max);
+    }
+
     let mut preset_row = div().flex().items_center().flex_wrap().gap_1p5();
-    for (i, &preset) in DPI_PRESETS.iter().enumerate() {
+    for (i, preset) in presets.into_iter().enumerate() {
         let (nx, ny) = make_target(preset);
         preset_row = preset_row.child(
             pill_button(
@@ -297,6 +318,32 @@ fn render_dpi_axis_editor(
             })),
         );
     }
+
+    let q1 = clamp_dpi_for(
+        spec.dpi_min + (spec.dpi_max - spec.dpi_min) / 4,
+        spec.dpi_min,
+        spec.dpi_max,
+        spec.dpi_step,
+    );
+    let q2 = clamp_dpi_for(
+        spec.dpi_min + (spec.dpi_max - spec.dpi_min) / 2,
+        spec.dpi_min,
+        spec.dpi_max,
+        spec.dpi_step,
+    );
+    let q3 = clamp_dpi_for(
+        spec.dpi_min + (spec.dpi_max - spec.dpi_min) * 3 / 4,
+        spec.dpi_min,
+        spec.dpi_max,
+        spec.dpi_step,
+    );
+    let scale_labels = vec![
+        spec.dpi_min.to_string(),
+        q1.to_string(),
+        q2.to_string(),
+        q3.to_string(),
+        spec.dpi_max.to_string(),
+    ];
 
     div()
         .flex()
@@ -331,9 +378,10 @@ fn render_dpi_axis_editor(
             SharedString::from(format!("dpi-slider-{axis_tag}")),
             kind,
             display_val as i32,
+            spec,
             SliderMode::Standard,
             None,
-            &["50", "6500", "13000", "19500", "26000"],
+            &scale_labels,
             app,
             cx,
         ))

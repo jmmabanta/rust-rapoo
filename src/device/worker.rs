@@ -5,10 +5,11 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use hidapi::HidApi;
 use log::{debug, error, info, warn};
 
-use crate::device::{DeviceError, Vt3Device};
+use crate::device::udev::{PermissionBlockedDevice, install_udev_rule};
+use crate::device::{DeviceError, RapooDevice};
 use crate::protocol::{
     ButtonAction, CommProtocol, ConnectionMode, DeviceSnapshot, PhysicalButton, PollingRate,
-    RfStrategy, TelemetrySnapshot,
+    RfStrategy, TelemetrySnapshot, clamp_dpi_for,
 };
 
 /// Commands sent from the GPUI thread to the dedicated HID worker thread.
@@ -16,6 +17,7 @@ use crate::protocol::{
 pub enum DeviceCommand {
     Reconnect,
     Refresh,
+    InstallUdevRules(PermissionBlockedDevice),
     SwitchProfile(u8),
     SetActiveDpiStage(u8),
     SetDpiStage { stage: u8, x: u16, y: u16 },
@@ -41,6 +43,8 @@ pub enum DeviceCommand {
 pub enum DeviceEvent {
     Connected(DeviceSnapshot),
     Disconnected { reason: Option<String> },
+    PermissionRequired(PermissionBlockedDevice),
+    UdevInstallResult(Result<String, String>),
     StateUpdated { snapshot: DeviceSnapshot, notice: Option<String> },
     Telemetry(TelemetrySnapshot),
     Error(String),
@@ -78,36 +82,52 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
         }
     };
 
-    let mut device: Option<Vt3Device> = None;
+    let mut device: Option<RapooDevice> = None;
     let mut snapshot: Option<DeviceSnapshot> = None;
     let mut last_telemetry: Option<TelemetrySnapshot> = None;
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     let mut last_hotplug_check = Instant::now();
+    let mut last_active_bat_poll = Instant::now();
 
     loop {
         // 1. Auto-connect when disconnected.
         if device.is_none() && last_scan.elapsed() >= Duration::from_millis(1500) {
             last_scan = Instant::now();
-            match Vt3Device::open(&mut api) {
+            match RapooDevice::open(&mut api) {
                 Ok(dev) => match dev.read_full_snapshot(last_telemetry) {
                     Ok(snap) => {
-                        info!("Connected and loaded VT3 Gen 2 snapshot");
+                        info!("Connected and loaded Rapoo {} snapshot", snap.spec.model);
                         snapshot = Some(snap.clone());
                         device = Some(dev);
                         let _ = evt_tx.send(DeviceEvent::Connected(snap));
                     }
                     Err(err) => {
-                        warn!("Opened VT3 Gen 2 but initial EEPROM read failed: {}", err);
+                        warn!(
+                            "Opened Rapoo {} but initial EEPROM read failed: {}",
+                            dev.spec().model,
+                            err
+                        );
                         let _ = evt_tx.send(DeviceEvent::Disconnected {
-                            reason: Some(format!("Mouse asleep or unreachable: {err}")),
+                            reason: Some(format!(
+                                "Rapoo {} asleep or unreachable: {err}",
+                                dev.spec().model
+                            )),
                         });
                     }
                 },
                 Err(DeviceError::NotFound) => {
-                    // Normal when unplugged; stay quiet unless requested explicitly.
+                    // Normal when unplugged.
+                }
+                Err(DeviceError::PermissionBlocked(blocked)) => {
+                    warn!(
+                        "Linux hidraw permission denied for Rapoo {} ({})",
+                        blocked.model_name,
+                        blocked.pid_summary()
+                    );
+                    let _ = evt_tx.send(DeviceEvent::PermissionRequired(*blocked));
                 }
                 Err(err) => {
-                    warn!("Failed to open VT3 Gen 2: {}", err);
+                    warn!("Failed to open Rapoo mouse: {}", err);
                     let _ = evt_tx.send(DeviceEvent::Disconnected {
                         reason: Some(err.to_string()),
                     });
@@ -121,8 +141,8 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
         {
             last_hotplug_check = Instant::now();
             let switched_to_wired =
-                dev.mode() == ConnectionMode::Wireless && Vt3Device::is_wired_present(&mut api);
-            let current_gone = !Vt3Device::is_pid_present(&mut api, dev.pid());
+                dev.mode() == ConnectionMode::Wireless && dev.is_wired_present(&mut api);
+            let current_gone = !RapooDevice::is_pid_present(&mut api, dev.pid());
 
             if switched_to_wired || current_gone {
                 info!(
@@ -147,6 +167,24 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                     last_scan = Instant::now() - Duration::from_secs(10);
                     break;
                 }
+                Ok(DeviceCommand::InstallUdevRules(blocked)) => {
+                    match install_udev_rule(&blocked) {
+                        Ok(()) => {
+                            let _ = evt_tx.send(DeviceEvent::UdevInstallResult(Ok(format!(
+                                "Installed /etc/udev/rules.d/{} for Rapoo {}. Reconnecting…",
+                                blocked.rule_filename, blocked.model_name
+                            ))));
+                            // Trigger immediate reconnect attempt now that udevadm reloaded permissions.
+                            device = None;
+                            snapshot = None;
+                            last_scan = Instant::now() - Duration::from_secs(10);
+                        }
+                        Err(err) => {
+                            let _ = evt_tx.send(DeviceEvent::UdevInstallResult(Err(err)));
+                        }
+                    }
+                    break;
+                }
                 Ok(cmd) => {
                     if let (Some(dev), Some(snap)) = (device.as_ref(), snapshot.as_mut()) {
                         if let Err(err) = handle_command(dev, snap, cmd, &evt_tx) {
@@ -164,7 +202,7 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                         }
                     } else {
                         let _ = evt_tx.send(DeviceEvent::Error(
-                            "No Rapoo VT3 Gen 2 connected.".to_string(),
+                            "No supported Rapoo mouse connected.".to_string(),
                         ));
                     }
                 }
@@ -173,12 +211,23 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
             }
         }
 
-        // 4. Poll passive Report ID `0x07` telemetry (non-blocking 60ms wait).
+        // 4. Poll passive telemetry (or periodic active battery query on Telink3228C).
         if let Some(ref dev) = device {
+            if last_active_bat_poll.elapsed() >= Duration::from_secs(15) {
+                last_active_bat_poll = Instant::now();
+                if let Ok(Some(bat)) = dev.query_active_battery() {
+                    last_telemetry = Some(bat);
+                    if let Some(ref mut snap) = snapshot {
+                        snap.telemetry = Some(bat);
+                    }
+                    let _ = evt_tx.send(DeviceEvent::Telemetry(bat));
+                }
+            }
+
             match dev.poll_telemetry(60) {
                 Ok(Some(telemetry)) => {
                     debug!(
-                        "Telemetry 0x07: bat={}% ({:?}), dpi_stage={} ({}x{})",
+                        "Telemetry: bat={}% ({:?}), dpi_stage={} ({}x{})",
                         telemetry.battery_percent,
                         telemetry.battery_status,
                         telemetry.active_dpi_stage,
@@ -197,13 +246,13 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                         }
                         if let Some(prof) = telemetry.active_profile
                             && prof != snap.active_profile
+                            && prof < snap.spec.profile_slots
                         {
                             profile_changed = true;
                         }
                     }
                     let _ = evt_tx.send(DeviceEvent::Telemetry(telemetry));
 
-                    // If user switched onboard profile via a mouse button, reload full slot state.
                     if profile_changed
                         && let Ok(fresh) = dev.read_full_snapshot(last_telemetry)
                     {
@@ -231,12 +280,13 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
 }
 
 fn handle_command(
-    dev: &Vt3Device,
+    dev: &RapooDevice,
     snap: &mut DeviceSnapshot,
     cmd: DeviceCommand,
     evt_tx: &Sender<DeviceEvent>,
 ) -> Result<(), DeviceError> {
     let slot = snap.active_profile;
+    let spec = snap.spec;
     let notice = match cmd {
         DeviceCommand::Refresh => {
             *snap = dev.read_full_snapshot(snap.telemetry)?;
@@ -253,17 +303,18 @@ fn handle_command(
             format!("Active DPI stage set to Stage {}", snap.dpi.active_stage + 1)
         }
         DeviceCommand::SetDpiStage { stage, x, y } => {
-            dev.write_dpi_stage(slot, stage, x, y)?;
+            let xc = clamp_dpi_for(x, spec.dpi_min, spec.dpi_max, spec.dpi_step);
+            let yc = if spec.independent_xy {
+                clamp_dpi_for(y, spec.dpi_min, spec.dpi_max, spec.dpi_step)
+            } else {
+                xc
+            };
+            dev.write_dpi_stage(slot, stage, xc, yc)?;
             if let Some(st) = snap.dpi.stages.get_mut(stage as usize) {
-                st.x = crate::protocol::clamp_dpi(x);
-                st.y = crate::protocol::clamp_dpi(y);
+                st.x = xc;
+                st.y = yc;
             }
-            format!(
-                "Saved Stage {} DPI ({}×{}) to onboard memory",
-                stage + 1,
-                crate::protocol::clamp_dpi(x),
-                crate::protocol::clamp_dpi(y)
-            )
+            format!("Saved Stage {} DPI ({xc}×{yc}) to onboard memory", stage + 1)
         }
         DeviceCommand::SetEnabledDpiCount(count) => {
             let clamped = count.clamp(1, 7);
@@ -295,7 +346,11 @@ fn handle_command(
             let clamped = step.clamp(1, 11);
             dev.write_lod_step(slot, clamped)?;
             snap.performance.lod_step = clamped;
-            format!("Lift-Off Distance saved: {:.1} mm", snap.performance.lod_mm())
+            let min_t = spec.lod_min_tenths.unwrap_or(10);
+            format!(
+                "Lift-Off Distance saved: {:.1} mm",
+                snap.performance.lod_mm_for(min_t)
+            )
         }
         DeviceCommand::SetMotionSync(enabled) => {
             dev.write_motion_sync(slot, enabled)?;
@@ -355,9 +410,14 @@ fn handle_command(
         DeviceCommand::ResetAllButtons => {
             dev.reset_all_buttons(slot)?;
             snap.buttons = dev.read_button_map(slot)?;
-            "Restored all 10 buttons to factory defaults".to_string()
+            format!(
+                "Restored all {} buttons to factory defaults",
+                snap.buttons.len()
+            )
         }
-        DeviceCommand::Reconnect | DeviceCommand::Shutdown => unreachable!(),
+        DeviceCommand::Reconnect | DeviceCommand::InstallUdevRules(_) | DeviceCommand::Shutdown => {
+            unreachable!()
+        }
     };
 
     let _ = evt_tx.send(DeviceEvent::StateUpdated {

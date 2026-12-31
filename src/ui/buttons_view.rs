@@ -37,7 +37,14 @@ pub fn render_buttons_view(
     snap: &DeviceSnapshot,
     cx: &mut Context<RapooApp>,
 ) -> Div {
-    let selected_btn = app.selected_button;
+    let selected_btn = if snap.buttons.iter().any(|(b, _)| *b == app.selected_button) {
+        app.selected_button
+    } else {
+        snap.buttons
+            .first()
+            .map(|(b, _)| *b)
+            .unwrap_or(PhysicalButton::Left)
+    };
     let current_action = snap
         .buttons
         .iter()
@@ -144,7 +151,7 @@ pub fn render_buttons_view(
                 .items_center()
                 .justify_between()
                 .child(section_title(
-                    "VT3 Gen 2 Buttons (10)",
+                    format!("{} Buttons ({})", snap.spec.model, snap.buttons.len()),
                     "Select any button to remap in EEPROM",
                 ))
                 .child(

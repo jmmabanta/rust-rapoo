@@ -4,7 +4,7 @@ use super::{
     ACK_BUSY, ACK_OK, BatteryStatus, ButtonAction, CMD_READ_EEPROM, CMD_WRITE_EEPROM,
     COMMAND_REPORT_LEN, ConnectionMode, DPI_MAX_STAGES, DiyAction, DpiAction, DpiStage,
     PollingRate, REPORT_ID_COMMAND, REPORT_ID_TELEMETRY, SpecialAction, TelemetrySnapshot,
-    WheelDirection, clamp_dpi,
+    WheelDirection, clamp_dpi_for,
 };
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -92,21 +92,37 @@ pub fn parse_feature_ack_payload<'a>(
     }
 }
 
-/// Decode 14-byte little-endian DPI arrays (X and Y) into 7 `DpiStage` entries.
-pub fn decode_dpi_stages(x_bytes: &[u8], y_bytes: &[u8]) -> [DpiStage; DPI_MAX_STAGES] {
+/// Decode 14-byte little-endian DPI arrays (X and Y) into 7 `DpiStage` entries clamped to sensor bounds.
+pub fn decode_dpi_stages_for(
+    x_bytes: &[u8],
+    y_bytes: &[u8],
+    min: u16,
+    max: u16,
+    step: u16,
+) -> [DpiStage; DPI_MAX_STAGES] {
     let mut stages = [DpiStage { x: 800, y: 800 }; DPI_MAX_STAGES];
     for (i, stage) in stages.iter_mut().enumerate() {
         let off = i * 2;
         if off + 1 < x_bytes.len() {
             let x = u16::from_le_bytes([x_bytes[off], x_bytes[off + 1]]);
-            stage.x = if x == 0 { 800 } else { clamp_dpi(x) };
+            stage.x = if x == 0 { 800 } else { clamp_dpi_for(x, min, max, step) };
         }
         if off + 1 < y_bytes.len() {
             let y = u16::from_le_bytes([y_bytes[off], y_bytes[off + 1]]);
-            stage.y = if y == 0 { stage.x } else { clamp_dpi(y) };
+            stage.y = if y == 0 {
+                stage.x
+            } else {
+                clamp_dpi_for(y, min, max, step)
+            };
         }
     }
     stages
+}
+
+/// Decode 14-byte little-endian DPI arrays using default PAW3398 bounds (50..=26000, step 50).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn decode_dpi_stages(x_bytes: &[u8], y_bytes: &[u8]) -> [DpiStage; DPI_MAX_STAGES] {
+    decode_dpi_stages_for(x_bytes, y_bytes, 50, 26_000, 50)
 }
 
 /// Encode 7 `DpiStage` entries into separate 14-byte little-endian X and Y buffers.
@@ -115,14 +131,155 @@ pub fn encode_dpi_stages(stages: &[DpiStage; DPI_MAX_STAGES]) -> ([u8; 14], [u8;
     let mut x_buf = [0u8; 14];
     let mut y_buf = [0u8; 14];
     for (i, stage) in stages.iter().enumerate() {
-        let x = clamp_dpi(stage.x).to_le_bytes();
-        let y = clamp_dpi(stage.y).to_le_bytes();
+        let x = clamp_dpi_for(stage.x, 50, 26_000, 50).to_le_bytes();
+        let y = clamp_dpi_for(stage.y, 50, 26_000, 50).to_le_bytes();
         x_buf[i * 2] = x[0];
         x_buf[i * 2 + 1] = x[1];
         y_buf[i * 2] = y[0];
         y_buf[i * 2 + 1] = y[1];
     }
     (x_buf, y_buf)
+}
+
+// -----------------------------------------------------------------------------
+// Telink 8273 (MT series) & Telink 8373 (M510) 32-byte `0xBA` EEPROM framing
+// -----------------------------------------------------------------------------
+
+pub const TELINK_BA_REPORT_ID: u8 = 0xBA;
+pub const TELINK_BA_REPORT_LEN: usize = 32; // 1B report ID + 31B payload
+pub const TELINK_8273_TELEMETRY_ID: u8 = 0xBB;
+pub const TELINK_8373_TELEMETRY_ID: u8 = 0xBC;
+
+/// Build a 32-byte `0xBA` EEPROM read command for Telink 8273 (`cmd = 0xA4`) or 8373 (`cmd = 0xA1`).
+pub fn build_telink_ba_read(
+    prefix: u8,
+    cmd: u8,
+    addr: u32,
+    length: u8,
+) -> Result<[u8; TELINK_BA_REPORT_LEN], ProtocolError> {
+    if length as usize > 24 {
+        return Err(ProtocolError::ReadTooLong(length as usize));
+    }
+    let mut buf = [0u8; TELINK_BA_REPORT_LEN];
+    buf[0] = TELINK_BA_REPORT_ID;
+    buf[1] = prefix;
+    buf[2] = cmd;
+    buf[3] = length;
+    buf[4..8].copy_from_slice(&addr.to_le_bytes());
+    Ok(buf)
+}
+
+/// Build a 32-byte `0xBA` EEPROM write command for Telink 8273 (`cmd = 0xA5`) or 8373 (`cmd = 0xA2`).
+pub fn build_telink_ba_write(
+    prefix: u8,
+    cmd: u8,
+    addr: u32,
+    data: &[u8],
+) -> Result<[u8; TELINK_BA_REPORT_LEN], ProtocolError> {
+    if data.len() > 24 {
+        return Err(ProtocolError::WriteTooLong(data.len()));
+    }
+    let mut buf = [0u8; TELINK_BA_REPORT_LEN];
+    buf[0] = TELINK_BA_REPORT_ID;
+    buf[1] = prefix;
+    buf[2] = cmd;
+    buf[3] = data.len() as u8;
+    buf[4..8].copy_from_slice(&addr.to_le_bytes());
+    buf[8..8 + data.len()].copy_from_slice(data);
+    Ok(buf)
+}
+
+/// Decode Telink 8273 `0xBB` passive telemetry report (`[0xBB, 0xB0, mode, cpi_lo, cpi_hi, bat_valid, bat_pct]`).
+pub fn decode_telink_8273_telemetry(report: &[u8]) -> Option<TelemetrySnapshot> {
+    if report.len() < 7 || report[0] != TELINK_8273_TELEMETRY_ID || report[1] != 0xB0 {
+        return None;
+    }
+    let cpi = u16::from_le_bytes([report[3], report[4]]);
+    let bat_status = if report[5] == 1 {
+        BatteryStatus::Discharging
+    } else {
+        BatteryStatus::Unknown
+    };
+    let bat_pct = report[6].min(100);
+    Some(TelemetrySnapshot {
+        con_protocol: report[2] & 0x0F,
+        active_dpi_stage: 0,
+        active_x_dpi: cpi,
+        active_y_dpi: cpi,
+        battery_status: bat_status,
+        battery_percent: bat_pct,
+        polling_rate: None,
+        active_profile: None,
+        rf_connected: None,
+    })
+}
+
+/// Decode Telink 8373 `0xBC` passive status report.
+pub fn decode_telink_8373_telemetry(report: &[u8]) -> Option<TelemetrySnapshot> {
+    if report.len() < 9 || report[0] != TELINK_8373_TELEMETRY_ID || report[1] == 0xAA {
+        return None;
+    }
+    let p = &report[1..];
+    let cpi = u16::from_le_bytes([p[2], p[3]]);
+    let bat_status = match p[4] {
+        1 => BatteryStatus::Discharging,
+        2 => BatteryStatus::Charging,
+        _ => BatteryStatus::Unknown,
+    };
+    Some(TelemetrySnapshot {
+        con_protocol: p[0] & 0x0F,
+        active_dpi_stage: p[1],
+        active_x_dpi: cpi,
+        active_y_dpi: cpi,
+        battery_status: bat_status,
+        battery_percent: p[5].min(100),
+        polling_rate: PollingRate::from_protocol(p[6]),
+        active_profile: Some(p[7]),
+        rf_connected: None,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Telink 3228C (Vision AP, e.g. VT2 ULTRA V2) 64-byte `0x04` checksummed framing
+// -----------------------------------------------------------------------------
+
+pub const VISION_AP_REPORT_ID: u8 = 0x04;
+pub const VISION_AP_REPORT_LEN: usize = 64; // 1B report ID + 63B payload
+
+/// Compute 16-bit additive checksum over bytes `2..63` of a Vision AP payload (`gV`).
+pub fn vision_ap_checksum(payload: &[u8]) -> u16 {
+    payload
+        .iter()
+        .skip(2)
+        .fold(0u16, |acc, &b| acc.wrapping_add(b as u16))
+}
+
+/// Build a 64-byte Vision AP Output Report (`Report ID 0x04`).
+pub fn build_vision_ap_report(
+    cmd: u8,
+    len: u8,
+    addr: u16,
+    data: Option<&[u8]>,
+) -> Result<[u8; VISION_AP_REPORT_LEN], ProtocolError> {
+    if let Some(d) = data
+        && d.len() > 56
+    {
+        return Err(ProtocolError::WriteTooLong(d.len()));
+    }
+    let mut buf = [0u8; VISION_AP_REPORT_LEN];
+    buf[0] = VISION_AP_REPORT_ID;
+    let payload = &mut buf[1..];
+    payload[2] = cmd;
+    payload[3] = len;
+    payload[4] = (addr & 0xFF) as u8;
+    payload[5] = (addr >> 8) as u8;
+    if let Some(d) = data {
+        payload[7..7 + d.len()].copy_from_slice(d);
+    }
+    let sum = vision_ap_checksum(payload);
+    payload[0] = (sum & 0xFF) as u8;
+    payload[1] = (sum >> 8) as u8;
+    Ok(buf)
 }
 
 /// Natural wheel direction parity per hardware button index (`su` map in AHUB).
@@ -295,7 +452,7 @@ mod tests {
     use super::*;
     use crate::protocol::{
         ADDR_CONFIG_CURRENT, ModifierMask, MouseButtonMask, PhysicalButton, addr_button,
-        addr_dpi_x_list, addr_polling_rate, slot_base,
+        addr_dpi_x_list, addr_polling_rate, clamp_dpi, slot_base,
     };
 
     #[test]
@@ -476,5 +633,58 @@ mod tests {
         assert_eq!(CommProtocol::Initial.to_protocol(), 2);
         assert_eq!(CommProtocol::from_protocol(0), CommProtocol::Turbo);
         assert_eq!(CommProtocol::from_protocol(2), CommProtocol::Initial);
+    }
+
+    #[test]
+    fn catalog_covers_all_major_rapoo_families() {
+        use crate::protocol::catalog::{DriverKind, MOUSE_CATALOG, lookup_by_vid_pid};
+
+        assert!(MOUSE_CATALOG.len() >= 90);
+        let (vt3, mode) = lookup_by_vid_pid(0x24AE, 0x1412).expect("VT3 wireless");
+        assert_eq!(vt3.model, "VT3");
+        assert_eq!(mode, ConnectionMode::Wireless);
+        assert_eq!(vt3.driver, DriverKind::Nrf54L);
+
+        let (vt3_wired, mode_w) = lookup_by_vid_pid(0x24AE, 0x4612).expect("VT3 wired");
+        assert_eq!(vt3_wired.model, "VT3");
+        assert_eq!(mode_w, ConnectionMode::Wired);
+
+        let (mt760, _) = lookup_by_vid_pid(0x24AE, 0x1870).expect("MT760L wireless");
+        assert_eq!(mt760.driver, DriverKind::Telink8273);
+        assert_eq!(mt760.dpi_max, 4000);
+
+        let (vt1se, _) = lookup_by_vid_pid(0x24AE, 0x1A11).expect("VT1 SE wireless");
+        assert_eq!(vt1se.driver, DriverKind::Ch584);
+        assert_eq!(vt1se.profile_slots, 4);
+
+        let (m510, _) = lookup_by_vid_pid(0x24AE, 0x18DF).expect("M510 Silent");
+        assert_eq!(m510.driver, DriverKind::Telink8373);
+
+        let (vt2u, _) = lookup_by_vid_pid(0x24AE, 0x1472).expect("VT2 ULTRA V2");
+        assert_eq!(vt2u.driver, DriverKind::Telink3228C);
+    }
+
+    #[test]
+    fn telink_and_vision_ap_framing() {
+        let ba_read = build_telink_ba_read(0xA5, 0xA4, 1592, 24).unwrap();
+        assert_eq!(ba_read.len(), 32);
+        assert_eq!(ba_read[0], 0xBA);
+        assert_eq!(ba_read[1], 0xA5);
+        assert_eq!(ba_read[2], 0xA4);
+        assert_eq!(ba_read[3], 24);
+        assert_eq!(&ba_read[4..8], &1592u32.to_le_bytes());
+
+        let bb_raw = [0xBB, 0xB0, 0x00, 0x20, 0x03, 0x01, 78];
+        let t8273 = decode_telink_8273_telemetry(&bb_raw).unwrap();
+        assert_eq!(t8273.active_x_dpi, 800);
+        assert_eq!(t8273.battery_percent, 78);
+        assert_eq!(t8273.battery_status, BatteryStatus::Discharging);
+
+        let vap = build_vision_ap_report(173, 6, 0, None).unwrap();
+        assert_eq!(vap.len(), 64);
+        assert_eq!(vap[0], 0x04);
+        assert_eq!(vap[3], 173);
+        let expected_sum = 173u16 + 6u16;
+        assert_eq!(u16::from_le_bytes([vap[1], vap[2]]), expected_sum);
     }
 }

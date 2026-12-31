@@ -6,7 +6,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
+use crate::device::udev::PermissionBlockedDevice;
 use crate::device::worker::{DeviceCommand, DeviceEvent, HidWorkerHandle, spawn_hid_worker};
+use crate::protocol::catalog::MOUSE_CATALOG;
 use crate::protocol::{DPI_MAX_STAGES, DeviceSnapshot, PhysicalButton, TelemetrySnapshot};
 use crate::ui::buttons_view::{ActionCategory, render_buttons_view};
 use crate::ui::dpi_view::render_dpi_view;
@@ -40,6 +42,8 @@ pub struct RapooApp {
     worker: HidWorkerHandle,
     pub snapshot: Option<DeviceSnapshot>,
     pub telemetry: Option<TelemetrySnapshot>,
+    pub permission_blocked: Option<PermissionBlockedDevice>,
+    pub installing_udev: bool,
     pub active_tab: ActiveTab,
     pub independent_xy: bool,
     pub selected_button: PhysicalButton,
@@ -57,7 +61,6 @@ impl RapooApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let worker = spawn_hid_worker();
 
-        // Lightweight async poller draining HID worker events onto the GPUI thread.
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -74,6 +77,8 @@ impl RapooApp {
             worker,
             snapshot: None,
             telemetry: None,
+            permission_blocked: None,
+            installing_udev: false,
             active_tab: ActiveTab::Dpi,
             independent_xy: false,
             selected_button: PhysicalButton::Left,
@@ -81,7 +86,7 @@ impl RapooApp {
             kb_modifiers: 0,
             slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             active_drag: None,
-            status_notice: Some("Scanning for Rapoo VT3 Gen 2…".to_string()),
+            status_notice: Some("Scanning for supported Rapoo mice…".to_string()),
             status_error: None,
             disconnect_reason: None,
             _poll_task: poll_task,
@@ -90,7 +95,12 @@ impl RapooApp {
 
     pub fn send_command(&mut self, cmd: DeviceCommand, cx: &mut Context<Self>) {
         self.status_error = None;
+        if matches!(cmd, DeviceCommand::InstallUdevRules(_)) {
+            self.installing_udev = true;
+            self.status_notice = Some("Requesting administrator permission to install udev rule…".to_string());
+        }
         if let Err(err) = self.worker.tx.send(cmd) {
+            self.installing_udev = false;
             self.status_error = Some(format!("HID worker channel closed: {err}"));
         }
         cx.notify();
@@ -109,11 +119,14 @@ impl RapooApp {
         mouse_x: Pixels,
         cx: &mut Context<Self>,
     ) {
+        let Some(spec) = self.snapshot.as_ref().map(|s| s.spec) else {
+            return;
+        };
         let Some(bounds) = self.slider_bounds.borrow().get(&kind).copied() else {
             return;
         };
         let ratio = ratio_from_x(bounds, mouse_x);
-        let value = value_from_ratio(kind, ratio);
+        let value = value_from_ratio(kind, ratio, spec);
         self.active_drag = Some(ActiveSliderDrag {
             kind,
             preview_value: value,
@@ -125,11 +138,14 @@ impl RapooApp {
         let Some(mut drag) = self.active_drag else {
             return;
         };
+        let Some(spec) = self.snapshot.as_ref().map(|s| s.spec) else {
+            return;
+        };
         let Some(bounds) = self.slider_bounds.borrow().get(&drag.kind).copied() else {
             return;
         };
         let ratio = ratio_from_x(bounds, mouse_x);
-        let next_val = value_from_ratio(drag.kind, ratio);
+        let next_val = value_from_ratio(drag.kind, ratio, spec);
         if next_val != drag.preview_value {
             drag.preview_value = next_val;
             self.active_drag = Some(drag);
@@ -150,7 +166,8 @@ impl RapooApp {
             SliderKind::DpiX | SliderKind::DpiY => {
                 let stage_idx = (snap.dpi.active_stage as usize).min(DPI_MAX_STAGES - 1);
                 let cur = snap.dpi.stages[stage_idx];
-                let split_xy = self.independent_xy || cur.independent_xy();
+                let split_xy =
+                    snap.spec.independent_xy && (self.independent_xy || cur.independent_xy());
                 let target = drag.preview_value as u16;
                 let (nx, ny) = if !split_xy {
                     (target, target)
@@ -198,14 +215,23 @@ impl RapooApp {
             match evt {
                 DeviceEvent::Connected(snap) => {
                     let active_idx = snap.dpi.active_stage as usize;
-                    self.independent_xy = snap
-                        .dpi
-                        .stages
-                        .get(active_idx)
-                        .is_some_and(|st| st.independent_xy());
+                    self.independent_xy = snap.spec.independent_xy
+                        && snap
+                            .dpi
+                            .stages
+                            .get(active_idx)
+                            .is_some_and(|st| st.independent_xy());
+                    if !snap.buttons.iter().any(|(b, _)| *b == self.selected_button)
+                        && let Some(&(first_btn, _)) = snap.buttons.first()
+                    {
+                        self.selected_button = first_btn;
+                    }
                     self.telemetry = snap.telemetry.or(self.telemetry);
+                    self.permission_blocked = None;
+                    self.installing_udev = false;
                     self.status_notice = Some(format!(
-                        "Connected via {} — loaded onboard Profile {}",
+                        "Connected to Rapoo {} ({}) — Profile {}",
+                        snap.spec.model,
                         snap.connection_mode.label(),
                         snap.active_profile + 1
                     ));
@@ -216,7 +242,31 @@ impl RapooApp {
                 DeviceEvent::Disconnected { reason } => {
                     self.snapshot = None;
                     self.disconnect_reason = reason;
-                    self.status_notice = Some("Disconnected — waiting for mouse…".to_string());
+                    if self.permission_blocked.is_none() {
+                        self.status_notice =
+                            Some("Disconnected — waiting for Rapoo mouse…".to_string());
+                    }
+                }
+                DeviceEvent::PermissionRequired(blocked) => {
+                    self.snapshot = None;
+                    self.status_notice = Some(format!(
+                        "Detected Rapoo {} ({}) — Linux hidraw permission required",
+                        blocked.model_name,
+                        blocked.pid_summary()
+                    ));
+                    self.permission_blocked = Some(blocked);
+                }
+                DeviceEvent::UdevInstallResult(res) => {
+                    self.installing_udev = false;
+                    match res {
+                        Ok(msg) => {
+                            self.status_error = None;
+                            self.status_notice = Some(msg);
+                        }
+                        Err(err) => {
+                            self.status_error = Some(err);
+                        }
+                    }
                 }
                 DeviceEvent::StateUpdated { snapshot, notice } => {
                     self.telemetry = snapshot.telemetry.or(self.telemetry);
@@ -250,18 +300,27 @@ impl RapooApp {
 
     fn render_header(&self, cx: &mut Context<Self>) -> Div {
         let connected = self.snapshot.is_some();
+        let title = match self.snapshot.as_ref() {
+            Some(snap) => format!("Rapoo {}", snap.spec.model),
+            None => "Rapoo Mouse Configurator".to_string(),
+        };
         let conn_label = match self.snapshot.as_ref() {
             Some(snap) => snap.connection_mode.label(),
+            None if self.permission_blocked.is_some() => "Permission Needed",
             None => "Disconnected",
         };
         let conn_dot = if connected {
             Theme::success()
+        } else if self.permission_blocked.is_some() {
+            Theme::warning()
         } else {
             Theme::danger()
         };
 
         let mut profile_bar = div().flex().items_center().flex_wrap().gap_1();
-        if let Some(snap) = self.snapshot.as_ref() {
+        if let Some(snap) = self.snapshot.as_ref()
+            && snap.spec.profile_slots > 1
+        {
             profile_bar = profile_bar.child(
                 div()
                     .text_xs()
@@ -333,7 +392,7 @@ impl RapooApp {
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .text_color(Theme::text_primary())
-                            .child("Rapoo VT3 Gen 2"),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -390,7 +449,7 @@ impl RapooApp {
                     format!("{} DPI", st.x)
                 }
                 ActiveTab::Performance => format!("{} Hz", snap.performance.polling_rate.hz()),
-                ActiveTab::Buttons => "10 keys".to_string(),
+                ActiveTab::Buttons => format!("{} keys", snap.buttons.len()),
             });
 
             nav = nav.child(
@@ -486,9 +545,143 @@ impl RapooApp {
             )
     }
 
+    fn render_permission_prompt(
+        &self,
+        blocked: &PermissionBlockedDevice,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let blocked_clone = blocked.clone();
+        let installing = self.installing_udev;
+
+        let prompt = card()
+            .max_w(px(680.0))
+            .p_6()
+            .gap_4()
+            .border_color(Theme::warning())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(Theme::text_primary())
+                            .child(format!(
+                                "Linux HID Permission Required — Rapoo {}",
+                                blocked.model_name
+                            )),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .bg(Theme::warning_soft())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::warning())
+                            .child(blocked.pid_summary()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(Theme::text_secondary())
+                    .child(format!(
+                        "Detected your Rapoo {} mouse, but Linux blocks non-root access to /dev/hidraw* by default. Click below to install a minimal udev rule strictly for this mouse (/etc/udev/rules.d/{}):",
+                        blocked.model_name, blocked.rule_filename
+                    )),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(Theme::bg_canvas())
+                    .border_1()
+                    .border_color(Theme::border())
+                    .text_xs()
+                    .text_color(Theme::text_primary())
+                    .child(blocked.rule_contents.trim().to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        pill_button(
+                            "install-udev-btn",
+                            if installing {
+                                "Installing udev Rule…".to_string()
+                            } else {
+                                format!("Install udev Rule for Rapoo {}", blocked.model_name)
+                            },
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            if !this.installing_udev {
+                                this.send_command(
+                                    DeviceCommand::InstallUdevRules(blocked_clone.clone()),
+                                    cx,
+                                );
+                            }
+                        })),
+                    )
+                    .child(
+                        pill_button("retry-after-udev", "Retry Connection", false).on_click(
+                            cx.listener(|this, _ev, _win, cx| {
+                                this.send_command(DeviceCommand::Reconnect, cx);
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(Theme::border())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::text_muted())
+                            .child("Or install manually from a terminal (replug dongle/cable if needed):"),
+                    )
+                    .child(
+                        div()
+                            .p_2p5()
+                            .rounded_md()
+                            .bg(Theme::bg_canvas())
+                            .border_1()
+                            .border_color(Theme::border())
+                            .text_xs()
+                            .text_color(Theme::text_secondary())
+                            .child(blocked.manual_command.clone()),
+                    ),
+            );
+
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(prompt)
+    }
+
     fn render_disconnected_state(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(ref blocked) = self.permission_blocked {
+            return self.render_permission_prompt(blocked, cx);
+        }
+
         let mut box_view = card()
-            .max_w(px(560.0))
+            .max_w(px(580.0))
             .p_6()
             .gap_4()
             .child(
@@ -496,13 +689,16 @@ impl RapooApp {
                     .text_lg()
                     .font_weight(FontWeight::BOLD)
                     .text_color(Theme::text_primary())
-                    .child("Waiting for Rapoo VT3 Gen 2"),
+                    .child("Waiting for a Rapoo Mouse"),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(Theme::text_secondary())
-                    .child("Connect your VT3 Gen 2 via the 2.4 GHz wireless receiver (24AE:1412) or USB-C cable (24AE:4612). If the mouse is asleep, move or click it to wake the radio."),
+                    .child(format!(
+                        "Connect any supported Rapoo mouse ({} hub.rapoo.com models supported, wired or 2.4 GHz wireless). If your mouse is asleep, move or click it to wake the radio.",
+                        MOUSE_CATALOG.len()
+                    )),
             );
 
         if let Some(ref reason) = self.disconnect_reason {
@@ -535,7 +731,7 @@ impl RapooApp {
                     div()
                         .text_xs()
                         .text_color(Theme::text_muted())
-                        .child("Linux: install 99-rapoo-vt3.rules if hidraw permission is denied."),
+                        .child("Linux permissions are auto-detected if a Rapoo mouse is blocked."),
                 ),
         );
 
@@ -557,6 +753,16 @@ impl RapooApp {
             ("Ready".to_string(), Theme::text_muted())
         };
 
+        let right_label = match self.snapshot.as_ref() {
+            Some(snap) => format!(
+                "{} · {:04X}:{:04X}",
+                snap.spec.driver.label(),
+                snap.spec.vid,
+                snap.pid
+            ),
+            None => format!("{} Rapoo models supported", MOUSE_CATALOG.len()),
+        };
+
         div()
             .flex()
             .items_center()
@@ -571,7 +777,7 @@ impl RapooApp {
                 div()
                     .text_xs()
                     .text_color(Theme::text_muted())
-                    .child("VT_nrf54L · 24AE:1412 / 4612"),
+                    .child(right_label),
             )
     }
 }

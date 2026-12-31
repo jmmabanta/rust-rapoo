@@ -25,7 +25,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(880.0), px(580.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Rapoo VT3 Gen 2 Configurator".into()),
+                    title: Some("Rapoo Mouse Configurator".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

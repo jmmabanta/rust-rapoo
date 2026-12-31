@@ -1,3 +1,4 @@
+pub mod udev;
 pub mod worker;
 
 use std::thread;
@@ -7,22 +8,26 @@ use hidapi::{HidApi, HidDevice, HidError};
 use log::{debug, info, warn};
 use thiserror::Error;
 
+use crate::device::udev::{PermissionBlockedDevice, detect_permission_blocked_mouse};
+use crate::protocol::catalog::{
+    DriverKind, GENERIC_NRF54L_SPEC, MouseModelSpec, lookup_by_vid_pid,
+};
 use crate::protocol::codec::{
-    FeatureAck, ProtocolError, build_read_eeprom_report, build_write_eeprom_report,
-    decode_button_action, decode_dpi_stages, decode_linear_ripple, decode_profile_name,
-    decode_telemetry_report, encode_button_action, encode_linear_ripple, parse_feature_ack_payload,
+    FeatureAck, ProtocolError, TELINK_BA_REPORT_LEN, VISION_AP_REPORT_ID,
+    build_read_eeprom_report, build_telink_ba_read, build_telink_ba_write, build_vision_ap_report,
+    build_write_eeprom_report, decode_button_action, decode_dpi_stages_for, decode_linear_ripple,
+    decode_profile_name, decode_telemetry_report, decode_telink_8273_telemetry,
+    decode_telink_8373_telemetry, encode_button_action, encode_linear_ripple,
+    parse_feature_ack_payload, vision_ap_checksum,
 };
 use crate::protocol::{
-    ADDR_CONFIG_CURRENT, ADDR_RF_PROTOCOL, ButtonAction, CommProtocol, ConnectionMode,
-    DEBOUNCE_MAX_MS, DPI_MAX_STAGES, DeviceSnapshot, DpiConfig, FEATURE_ACK_REPORT_LEN,
-    PROFILE_SLOT_COUNT, PerformanceConfig, PhysicalButton, PollingRate, ProfileSlotInfo, RAPOO_VID,
-    REPORT_ID_FEATURE_ACK, RfStrategy, SENSOR_ANGLE_MAX, SENSOR_ANGLE_MIN, SLEEP_TIME_MAX_MIN,
-    SLEEP_TIME_MIN_MIN, SLEEP_TIME_OFF, TELEMETRY_REPORT_LEN, TelemetrySnapshot,
-    VENDOR_USAGE_CONFIG, VENDOR_USAGE_PAGE, VT3_GEN2_PID_WIRED, VT3_GEN2_PID_WIRELESS, addr_button,
-    addr_config_name, addr_debounce_press, addr_debounce_release, addr_dpi_cur,
-    addr_dpi_enable_gear, addr_dpi_x_list, addr_dpi_y_list, addr_linear_ripple, addr_motion_sync,
-    addr_polling_rate, addr_rf_strategy, addr_sensor_angle, addr_silent_height, addr_sleep_time,
-    clamp_dpi,
+    ADDR_CONFIG_CURRENT, ADDR_RF_PROTOCOL, BatteryStatus, ButtonAction, CommProtocol,
+    ConnectionMode, DEBOUNCE_MAX_MS, DPI_MAX_STAGES, DeviceSnapshot, DiyAction, DpiAction,
+    DpiConfig, DpiStage, FEATURE_ACK_REPORT_LEN, MouseButtonMask, PerformanceConfig,
+    PhysicalButton, PollingRate, ProfileSlotInfo, RAPOO_VID, REPORT_ID_FEATURE_ACK, RfStrategy,
+    SENSOR_ANGLE_MAX, SENSOR_ANGLE_MIN, SLEEP_TIME_MAX_MIN, SLEEP_TIME_MIN_MIN, SLEEP_TIME_OFF,
+    SpecialAction, TELEMETRY_REPORT_LEN, TelemetrySnapshot, VENDOR_USAGE_CONFIG, VENDOR_USAGE_PAGE,
+    WheelDirection, clamp_dpi_for,
 };
 
 const MAX_RETRIES: usize = 6;
@@ -31,102 +36,208 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum DeviceError {
-    #[error("Rapoo VT3 Gen 2 not found (wired 24AE:4612 or wireless 24AE:1412)")]
+    #[error("No supported Rapoo mouse found")]
     NotFound,
-    #[error("HID permission denied — install 99-rapoo-vt3.rules udev rule on Linux: {0}")]
-    PermissionDenied(String),
+    #[error("HID permission denied for Rapoo {} ({})", .0.model_name, .0.pid_summary())]
+    PermissionBlocked(Box<PermissionBlockedDevice>),
     #[error("HID I/O error: {0}")]
     Hid(#[from] HidError),
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
     #[error("firmware command timed out waiting for ACK")]
     Timeout,
+    #[error("unsupported setting for this mouse model: {0}")]
+    Unsupported(&'static str),
 }
 
-/// Active connection to a Rapoo VT3 Gen 2 mouse over its vendor HID interface (`0xFF00:0x0002`).
-pub struct Vt3Device {
+/// Register offset layout for Report `0x06`/`0x08`/`0x07` mice (`Nrf54L` and `Ch584`).
+#[derive(Debug, Clone, Copy)]
+struct Eeprom06Layout {
+    slot_stride: u32,
+    slot_count: u8,
+    polling_rate_off: u32,
+    lod_off: u32,
+    motion_sync_off: u32,
+    dpi_x_off: u32,
+    dpi_enable_off: u32,
+    dpi_cur_off: u32,
+    debounce_press_off: u32,
+    debounce_release_off: u32,
+    sleep_time_off: u32,
+    linear_ripple_off: u32,
+    sensor_angle_off: u32,
+    dpi_y_off: u32,
+    rf_strategy_off: u32,
+    config_name_off: u32,
+    ch584_polling_codes: bool,
+}
+
+impl Eeprom06Layout {
+    const NRF54L: Self = Self {
+        slot_stride: 1024,
+        slot_count: 8,
+        polling_rate_off: 640,
+        lod_off: 644,
+        motion_sync_off: 645,
+        dpi_x_off: 648,
+        dpi_enable_off: 662,
+        dpi_cur_off: 664,
+        debounce_press_off: 704,
+        debounce_release_off: 705,
+        sleep_time_off: 706,
+        linear_ripple_off: 707,
+        sensor_angle_off: 708,
+        dpi_y_off: 712,
+        rf_strategy_off: 728,
+        config_name_off: 1004,
+        ch584_polling_codes: false,
+    };
+
+    const CH584: Self = Self {
+        slot_stride: 256,
+        slot_count: 4,
+        polling_rate_off: 64,
+        lod_off: 68,
+        motion_sync_off: 69,
+        dpi_x_off: 72,
+        dpi_enable_off: 86,
+        dpi_cur_off: 88,
+        debounce_press_off: 128,
+        debounce_release_off: 129,
+        sleep_time_off: 130,
+        linear_ripple_off: 131,
+        sensor_angle_off: 132,
+        dpi_y_off: 136,
+        rf_strategy_off: 152,
+        config_name_off: 236,
+        ch584_polling_codes: true,
+    };
+
+    const fn base(self, slot: u8) -> u32 {
+        let clamped = if slot >= self.slot_count { 0 } else { slot as u32 };
+        1536 + clamped * self.slot_stride
+    }
+}
+
+/// Active connection to any supported Rapoo mouse across all 5 `hub.rapoo.com` protocol families.
+pub struct RapooDevice {
     device: HidDevice,
+    spec: &'static MouseModelSpec,
     mode: ConnectionMode,
     pid: u16,
     path: String,
 }
 
-impl Vt3Device {
-    /// Discover and open a connected Rapoo VT3 Gen 2 (wired preferred over wireless if both present).
+impl RapooDevice {
+    /// Discover and open any connected supported Rapoo mouse (wired preferred over wireless).
     pub fn open(api: &mut HidApi) -> Result<Self, DeviceError> {
         api.refresh_devices()?;
 
-        // Collect all candidate interfaces for VT3 Gen 2 (wired or wireless).
-        let mut candidates: Vec<_> = api
-            .device_list()
-            .filter(|info| {
-                info.vendor_id() == RAPOO_VID && ConnectionMode::from_pid(info.product_id()).is_some()
-            })
-            .collect();
+        // Gather all candidate interfaces for known catalog mice OR unrecognized future 24AE nRF54L mice.
+        struct Candidate<'a> {
+            info: &'a hidapi::DeviceInfo,
+            spec: &'static MouseModelSpec,
+            mode: ConnectionMode,
+            is_known: bool,
+            usage_rank: u8,
+        }
+
+        let mut candidates = Vec::new();
+        for info in api.device_list() {
+            if info.vendor_id() != RAPOO_VID {
+                continue;
+            }
+            let pid = info.product_id();
+            if let Some((spec, mode)) = lookup_by_vid_pid(RAPOO_VID, pid) {
+                let usage_rank =
+                    if info.usage_page() == spec.usage_page && info.usage() == spec.usage {
+                        0
+                    } else if info.usage_page() == 0 && info.interface_number() == 1 {
+                        1
+                    } else {
+                        continue;
+                    };
+                candidates.push(Candidate {
+                    info,
+                    spec,
+                    mode,
+                    is_known: true,
+                    usage_rank,
+                });
+            } else if info.usage_page() == VENDOR_USAGE_PAGE && info.usage() == VENDOR_USAGE_CONFIG
+            {
+                let mode = if pid >= 0x4000 {
+                    ConnectionMode::Wired
+                } else {
+                    ConnectionMode::Wireless
+                };
+                candidates.push(Candidate {
+                    info,
+                    spec: &GENERIC_NRF54L_SPEC,
+                    mode,
+                    is_known: false,
+                    usage_rank: 2,
+                });
+            }
+        }
 
         if candidates.is_empty() {
+            // Check Linux sysfs for a permission-blocked Rapoo hidraw device.
+            if let Some(blocked) = detect_permission_blocked_mouse() {
+                return Err(DeviceError::PermissionBlocked(Box::new(blocked)));
+            }
             return Err(DeviceError::NotFound);
         }
 
-        // Score candidates:
-        // 1. Wired (0x4612) preferred over Wireless (0x1412) if cable is plugged in while dongle stays attached.
-        // 2. Exact match on Usage Page 0xFF00 & Usage 0x0002 (required on Windows, ideal on Linux).
-        // 3. Fallback to USB interface 1 (hidraw6 on Linux where usage_page may be 0 on older hidapi).
-        candidates.sort_by_key(|info| {
-            let mode_rank = if info.product_id() == VT3_GEN2_PID_WIRED {
-                0
-            } else {
-                1
-            };
-            let usage_rank = if info.usage_page() == VENDOR_USAGE_PAGE
-                && info.usage() == VENDOR_USAGE_CONFIG
-            {
-                0
-            } else if info.interface_number() == 1 {
-                1
-            } else {
-                2
-            };
-            (mode_rank, usage_rank)
+        candidates.sort_by_key(|c| {
+            let known_rank = if c.is_known { 0u8 } else { 1 };
+            let mode_rank = if c.mode == ConnectionMode::Wired { 0u8 } else { 1 };
+            (known_rank, mode_rank, c.usage_rank)
         });
 
-        let selected = candidates
-            .into_iter()
-            .find(|info| {
-                (info.usage_page() == VENDOR_USAGE_PAGE && info.usage() == VENDOR_USAGE_CONFIG)
-                    || info.interface_number() == 1
-            })
-            .ok_or(DeviceError::NotFound)?;
+        let selected = &candidates[0];
+        let pid = selected.info.product_id();
+        let path = selected.info.path().to_string_lossy().into_owned();
 
-        let pid = selected.product_id();
-        let mode = ConnectionMode::from_pid(pid).ok_or(DeviceError::NotFound)?;
-        let path = selected.path().to_string_lossy().into_owned();
-
-        let device = selected.open_device(api).map_err(|err| {
-            let msg = err.to_string();
-            if msg.to_lowercase().contains("permission") || msg.contains("EACCES") {
-                DeviceError::PermissionDenied(msg)
+        let device = selected.info.open_device(api).map_err(|err| {
+            let msg = err.to_string().to_lowercase();
+            if msg.contains("permission") || msg.contains("eacces") || msg.contains("access") {
+                let known_spec = if selected.is_known {
+                    Some(selected.spec)
+                } else {
+                    None
+                };
+                DeviceError::PermissionBlocked(Box::new(
+                    PermissionBlockedDevice::from_spec_or_pid(known_spec, pid),
+                ))
             } else {
                 DeviceError::Hid(err)
             }
         })?;
 
         info!(
-            "Opened Rapoo VT3 Gen 2 ({:?}, PID=0x{:04X}, path={}, usage={:04X}:{:04X}, iface={})",
-            mode,
+            "Opened Rapoo {} ({:?}, driver={:?}, PID=0x{:04X}, path={}, usage={:04X}:{:04X}, iface={})",
+            selected.spec.model,
+            selected.mode,
+            selected.spec.driver,
             pid,
             path,
-            selected.usage_page(),
-            selected.usage(),
-            selected.interface_number()
+            selected.info.usage_page(),
+            selected.info.usage(),
+            selected.info.interface_number()
         );
 
         Ok(Self {
             device,
-            mode,
+            spec: selected.spec,
+            mode: selected.mode,
             pid,
             path,
         })
+    }
+
+    pub fn spec(&self) -> &'static MouseModelSpec {
+        self.spec
     }
 
     pub fn mode(&self) -> ConnectionMode {
@@ -141,14 +252,16 @@ impl Vt3Device {
         &self.path
     }
 
-    /// Check whether a wired VT3 Gen 2 (`0x4612`) is currently enumerated.
-    pub fn is_wired_present(api: &mut HidApi) -> bool {
+    /// Check whether a wired PID for the current mouse model is enumerated.
+    pub fn is_wired_present(&self, api: &mut HidApi) -> bool {
+        let Some(wired_pid) = self.spec.wired_pid else {
+            return false;
+        };
         if api.refresh_devices().is_err() {
             return false;
         }
-        api.device_list().any(|info| {
-            info.vendor_id() == RAPOO_VID && info.product_id() == VT3_GEN2_PID_WIRED
-        })
+        api.device_list()
+            .any(|info| info.vendor_id() == RAPOO_VID && info.product_id() == wired_pid)
     }
 
     /// Check whether our currently connected PID is still present in USB enumeration.
@@ -160,8 +273,24 @@ impl Vt3Device {
             .any(|info| info.vendor_id() == RAPOO_VID && info.product_id() == pid)
     }
 
-    /// Execute a raw Output Report `0x06` command and poll Feature Report `0x08` until ACK.
-    fn send_and_wait(&self, report: &[u8], expected_data_len: usize) -> Result<Vec<u8>, DeviceError> {
+    fn eeprom06_layout(&self) -> Eeprom06Layout {
+        match self.spec.driver {
+            DriverKind::Ch584 => Eeprom06Layout::CH584,
+            _ => Eeprom06Layout::NRF54L,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Low-level Transport Primitives
+    // -------------------------------------------------------------------------
+
+    /// Output Report `0x06` + Feature Report `0x08` poll (`Nrf54L` / `Ch584`).
+    fn exchange_feature08(
+        &self,
+        report: &[u8],
+        expected_data_len: usize,
+        poll_delay_ms: u64,
+    ) -> Result<Vec<u8>, DeviceError> {
         self.device.write(report)?;
 
         let started = Instant::now();
@@ -171,14 +300,13 @@ impl Vt3Device {
             if started.elapsed() > COMMAND_TIMEOUT {
                 return Err(DeviceError::Timeout);
             }
-            thread::sleep(Duration::from_millis(self.mode.poll_delay_ms()));
+            thread::sleep(Duration::from_millis(poll_delay_ms));
 
             let mut buf = [0u8; FEATURE_ACK_REPORT_LEN];
             buf[0] = REPORT_ID_FEATURE_ACK;
 
             match self.device.get_feature_report(&mut buf) {
                 Ok(n) if n > 0 => {
-                    // hidapi keeps Report ID 0x08 in buf[0] on both Linux hidraw and Windows.
                     let payload = if buf[0] == REPORT_ID_FEATURE_ACK && n > 1 {
                         &buf[1..n]
                     } else {
@@ -192,7 +320,11 @@ impl Vt3Device {
                             thread::sleep(Duration::from_millis(BUSY_BACKOFF_MS));
                         }
                         Err(err) => {
-                            warn!("Feature report ACK parse error (attempt {}): {}", attempt + 1, err);
+                            warn!(
+                                "Feature report ACK parse error (attempt {}): {}",
+                                attempt + 1,
+                                err
+                            );
                             last_err = Some(DeviceError::Protocol(err));
                             thread::sleep(Duration::from_millis(BUSY_BACKOFF_MS));
                         }
@@ -213,21 +345,129 @@ impl Vt3Device {
         Err(last_err.unwrap_or(DeviceError::Timeout))
     }
 
-    /// Read `length` bytes from onboard mouse EEPROM at `addr`.
-    pub fn read_eeprom(&self, addr: u32, length: u8) -> Result<Vec<u8>, DeviceError> {
+    fn read_eeprom_06(&self, addr: u32, length: u8) -> Result<Vec<u8>, DeviceError> {
         let cmd = build_read_eeprom_report(self.mode, addr, length)?;
-        self.send_and_wait(&cmd, length as usize)
+        self.exchange_feature08(&cmd, length as usize, self.mode.poll_delay_ms())
     }
 
-    /// Write `data` directly to onboard mouse EEPROM at `addr`.
-    pub fn write_eeprom(&self, addr: u32, data: &[u8]) -> Result<(), DeviceError> {
+    fn write_eeprom_06(&self, addr: u32, data: &[u8]) -> Result<(), DeviceError> {
         let cmd = build_write_eeprom_report(self.mode, addr, data)?;
-        self.send_and_wait(&cmd, 0)?;
+        self.exchange_feature08(&cmd, 0, self.mode.poll_delay_ms())?;
         Ok(())
     }
 
-    /// Poll for a passive Report ID `0x07` telemetry packet with timeout (milliseconds).
+    /// Telink 8273 (`0xBA` + `0xA4`/`0xA5`) and Telink 8373 (`0xBA` + `0xA1`/`0xA2`).
+    fn read_telink_ba(&self, addr: u32, length: u8) -> Result<Vec<u8>, DeviceError> {
+        let (prefix, cmd_op, delay) = match self.spec.driver {
+            DriverKind::Telink8373 => (0xA5, 0xA1, 30),
+            _ => (
+                self.mode.command_routing_byte(),
+                0xA4,
+                if self.mode == ConnectionMode::Wireless {
+                    60
+                } else {
+                    10
+                },
+            ),
+        };
+        let frame: [u8; TELINK_BA_REPORT_LEN] = build_telink_ba_read(prefix, cmd_op, addr, length)?;
+        self.exchange_feature08(&frame, length as usize, delay)
+    }
+
+    fn write_telink_ba(&self, addr: u32, data: &[u8]) -> Result<(), DeviceError> {
+        let (prefix, cmd_op, delay) = match self.spec.driver {
+            DriverKind::Telink8373 => (0xA5, 0xA2, 30),
+            _ => (
+                self.mode.command_routing_byte(),
+                0xA5,
+                if self.mode == ConnectionMode::Wireless {
+                    60
+                } else {
+                    10
+                },
+            ),
+        };
+        let frame: [u8; TELINK_BA_REPORT_LEN] = build_telink_ba_write(prefix, cmd_op, addr, data)?;
+        self.exchange_feature08(&frame, 0, delay)?;
+        Ok(())
+    }
+
+    /// Vision AP (`Telink3228C` — VT2 ULTRA V2): Report ID `0x04` 64B request/response over IN pipe.
+    fn vision_ap_request(
+        &self,
+        cmd: u8,
+        len: u8,
+        addr: u16,
+        data: Option<&[u8]>,
+    ) -> Result<Vec<u8>, DeviceError> {
+        let frame = build_vision_ap_report(cmd, len, addr, data)?;
+        self.device.write(&frame)?;
+
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let mut buf = [0u8; 64];
+        while Instant::now() < deadline {
+            let n = self.device.read_timeout(&mut buf, 120)?;
+            if n < 8 || buf[0] != VISION_AP_REPORT_ID {
+                continue;
+            }
+            let payload = &buf[1..n];
+            let got_sum = u16::from_le_bytes([payload[0], payload[1]]);
+            if got_sum != vision_ap_checksum(payload) {
+                continue;
+            }
+            if payload[2] != cmd {
+                continue;
+            }
+            let ack = payload[6];
+            if ack != 0 {
+                return Err(DeviceError::Protocol(ProtocolError::UnexpectedAck(ack)));
+            }
+            let data_len = (payload[3] as usize).min(payload.len().saturating_sub(7));
+            return Ok(payload[7..7 + data_len].to_vec());
+        }
+        Err(DeviceError::Timeout)
+    }
+
+    fn vision_ap_read_area(&self, cmd: u8, base_addr: u16) -> Result<[u8; 128], DeviceError> {
+        let mut out = [0u8; 128];
+        let mut off = 0usize;
+        for chunk_len in [56usize, 56, 16] {
+            let chunk = self.vision_ap_request(cmd, chunk_len as u8, base_addr + off as u16, None)?;
+            if chunk.len() < chunk_len {
+                return Err(DeviceError::Protocol(ProtocolError::ResponseTooShort {
+                    expected: chunk_len,
+                    actual: chunk.len(),
+                }));
+            }
+            out[off..off + chunk_len].copy_from_slice(&chunk[..chunk_len]);
+            off += chunk_len;
+        }
+        Ok(out)
+    }
+
+    fn vision_ap_write_area(&self, cmd: u8, base_addr: u16, area: &[u8; 128]) -> Result<(), DeviceError> {
+        let mut off = 0usize;
+        for chunk_len in [56usize, 56, 16] {
+            self.vision_ap_request(
+                cmd,
+                chunk_len as u8,
+                base_addr + off as u16,
+                Some(&area[off..off + chunk_len]),
+            )?;
+            off += chunk_len;
+        }
+        Ok(())
+    }
+
+    /// Poll for an incoming asynchronous telemetry report (`0x07`, `0xBB`, or `0xBC`), or actively
+    /// query battery on `Telink3228C`.
     pub fn poll_telemetry(&self, timeout_ms: i32) -> Result<Option<TelemetrySnapshot>, DeviceError> {
+        if self.spec.driver == DriverKind::Telink3228C {
+            // Vision AP exposes an active battery query command (`0xAD` / 173).
+            thread::sleep(Duration::from_millis(timeout_ms.max(0) as u64));
+            return Ok(None);
+        }
+
         let mut buf = [0u8; 64];
         let n = self.device.read_timeout(&mut buf, timeout_ms)?;
         if n == 0 {
@@ -236,32 +476,124 @@ impl Vt3Device {
         if n >= TELEMETRY_REPORT_LEN {
             debug!("HID IN report ({}B): {:02X?}", n, &buf[..n.min(20)]);
         }
-        Ok(decode_telemetry_report(&buf[..n]))
+
+        let decoded = match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => decode_telemetry_report(&buf[..n]),
+            DriverKind::Telink8273 => decode_telink_8273_telemetry(&buf[..n]),
+            DriverKind::Telink8373 => decode_telink_8373_telemetry(&buf[..n]),
+            DriverKind::Telink3228C => None,
+        };
+        Ok(decoded)
+    }
+
+    /// Actively query battery on devices that support active battery polling (e.g. `Telink3228C`).
+    pub fn query_active_battery(&self) -> Result<Option<TelemetrySnapshot>, DeviceError> {
+        if self.spec.driver != DriverKind::Telink3228C {
+            return Ok(None);
+        }
+        let data = self.vision_ap_request(173, 6, 0, None)?;
+        if data.len() < 2 {
+            return Ok(None);
+        }
+        Ok(Some(TelemetrySnapshot {
+            con_protocol: if self.mode == ConnectionMode::Wired { 2 } else { 0 },
+            active_dpi_stage: 0,
+            active_x_dpi: 0,
+            active_y_dpi: 0,
+            battery_status: if data[1] == 1 {
+                BatteryStatus::Charging
+            } else {
+                BatteryStatus::Discharging
+            },
+            battery_percent: data[0].min(100),
+            polling_rate: None,
+            active_profile: None,
+            rf_connected: Some(true),
+        }))
     }
 
     // -------------------------------------------------------------------------
-    // Onboard Profiles (Slots 0..7)
+    // Onboard Profiles
     // -------------------------------------------------------------------------
 
     pub fn read_active_profile(&self) -> Result<u8, DeviceError> {
-        let data = self.read_eeprom(ADDR_CONFIG_CURRENT, 1)?;
-        Ok(data[0].min((PROFILE_SLOT_COUNT - 1) as u8))
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let data = self.read_eeprom_06(ADDR_CONFIG_CURRENT, 1)?;
+                Ok(data[0].min(self.spec.profile_slots.saturating_sub(1)))
+            }
+            DriverKind::Telink8273 => Ok(0),
+            DriverKind::Telink8373 => {
+                let data = self.read_telink_ba(12, 4)?;
+                Ok(data[0].min(1))
+            }
+            DriverKind::Telink3228C => {
+                let area = self.vision_ap_read_area(164, 0)?;
+                Ok(area[0].min(7))
+            }
+        }
     }
 
     pub fn set_active_profile(&self, slot: u8) -> Result<(), DeviceError> {
-        let s = slot.min((PROFILE_SLOT_COUNT - 1) as u8);
-        // AHUB writes [slot, slot] to ADDR_CONFIG_CURRENT.
-        self.write_eeprom(ADDR_CONFIG_CURRENT, &[s, s])
+        let clamped = slot.min(self.spec.profile_slots.saturating_sub(1));
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                self.write_eeprom_06(ADDR_CONFIG_CURRENT, &[clamped, clamped])
+            }
+            DriverKind::Telink8273 => Ok(()),
+            DriverKind::Telink8373 => {
+                let mut blk = self.read_telink_ba(12, 4)?;
+                blk[0] = clamped;
+                self.write_telink_ba(12, &blk)
+            }
+            DriverKind::Telink3228C => {
+                let mut area = self.vision_ap_read_area(164, 0)?;
+                area[0] = clamped;
+                self.vision_ap_write_area(165, 0, &area)
+            }
+        }
     }
 
     pub fn read_profiles(&self) -> Result<Vec<ProfileSlotInfo>, DeviceError> {
-        let mut profiles = Vec::with_capacity(PROFILE_SLOT_COUNT);
-        for slot in 0..PROFILE_SLOT_COUNT as u8 {
-            let raw = self.read_eeprom(addr_config_name(slot), 16)?;
-            profiles.push(ProfileSlotInfo {
-                index: slot,
-                name: decode_profile_name(&raw, slot),
-            });
+        let count = self.spec.profile_slots;
+        let mut profiles = Vec::with_capacity(count as usize);
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let layout = self.eeprom06_layout();
+                for slot in 0..count {
+                    let raw = self.read_eeprom_06(layout.base(slot) + layout.config_name_off, 16)?;
+                    profiles.push(ProfileSlotInfo {
+                        index: slot,
+                        name: decode_profile_name(&raw, slot),
+                    });
+                }
+            }
+            DriverKind::Telink8273 => {
+                profiles.push(ProfileSlotInfo {
+                    index: 0,
+                    name: "Default".to_string(),
+                });
+            }
+            DriverKind::Telink8373 => {
+                for slot in 0..count {
+                    let base = 16 + (slot as u32) * 72;
+                    let raw = self.read_telink_ba(base + 56, 16)?;
+                    profiles.push(ProfileSlotInfo {
+                        index: slot,
+                        name: decode_profile_name(&raw, slot),
+                    });
+                }
+            }
+            DriverKind::Telink3228C => {
+                for slot in 0..count {
+                    let name = self
+                        .vision_ap_request(187, 16, (slot as u16) * 16, None)
+                        .ok()
+                        .map(|raw| decode_profile_name(&raw, slot))
+                        .unwrap_or_else(|| format!("Profile {}", slot + 1));
+                    profiles.push(ProfileSlotInfo { index: slot, name });
+                }
+            }
         }
         Ok(profiles)
     }
@@ -271,20 +603,82 @@ impl Vt3Device {
     // -------------------------------------------------------------------------
 
     pub fn read_dpi_config(&self, slot: u8) -> Result<DpiConfig, DeviceError> {
-        let x_bytes = self.read_eeprom(addr_dpi_x_list(slot), (DPI_MAX_STAGES * 2) as u8)?;
-        let y_bytes = self.read_eeprom(addr_dpi_y_list(slot), (DPI_MAX_STAGES * 2) as u8)?;
-        let enable_raw = self.read_eeprom(addr_dpi_enable_gear(slot), 1)?;
-        let cur_raw = self.read_eeprom(addr_dpi_cur(slot), 1)?;
-
-        let stages = decode_dpi_stages(&x_bytes, &y_bytes);
-        let enabled_count = (enable_raw[0].saturating_add(1)).clamp(1, DPI_MAX_STAGES as u8);
-        let active_stage = cur_raw[0].min(enabled_count - 1);
-
-        Ok(DpiConfig {
-            stages,
-            enabled_count,
-            active_stage,
-        })
+        let (dmin, dmax, dstep) = (self.spec.dpi_min, self.spec.dpi_max, self.spec.dpi_step);
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                let b = l.base(slot);
+                let x_bytes = self.read_eeprom_06(b + l.dpi_x_off, (DPI_MAX_STAGES * 2) as u8)?;
+                let y_bytes = self.read_eeprom_06(b + l.dpi_y_off, (DPI_MAX_STAGES * 2) as u8)?;
+                let enable_raw = self.read_eeprom_06(b + l.dpi_enable_off, 1)?;
+                let cur_raw = self.read_eeprom_06(b + l.dpi_cur_off, 1)?;
+                let stages = decode_dpi_stages_for(&x_bytes, &y_bytes, dmin, dmax, dstep);
+                let enabled_count = (enable_raw[0].saturating_add(1)).clamp(1, DPI_MAX_STAGES as u8);
+                let active_stage = cur_raw[0].min(enabled_count - 1);
+                Ok(DpiConfig {
+                    stages,
+                    enabled_count,
+                    active_stage,
+                })
+            }
+            DriverKind::Telink8273 => {
+                let raw = self.read_telink_ba(1592, 24)?;
+                let enabled_count = (raw[14].saturating_add(1)).clamp(1, DPI_MAX_STAGES as u8);
+                let active_stage = raw[16].min(enabled_count - 1);
+                let mut stages = [DpiStage { x: 800, y: 800 }; DPI_MAX_STAGES];
+                for (i, st) in stages.iter_mut().enumerate() {
+                    let scaled = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                    let val = clamp_dpi_for(scaled.saturating_mul(50), dmin, dmax, dstep);
+                    st.x = val;
+                    st.y = val;
+                }
+                Ok(DpiConfig {
+                    stages,
+                    enabled_count,
+                    active_stage,
+                })
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (slot.min(1) as u32) * 72;
+                let raw = self.read_telink_ba(base + 40, 16)?;
+                let enabled_count = (raw[0].saturating_add(1)).clamp(1, DPI_MAX_STAGES as u8);
+                let active_stage = raw[1].min(enabled_count - 1);
+                let mut stages = [DpiStage { x: 800, y: 800 }; DPI_MAX_STAGES];
+                for (i, st) in stages.iter_mut().enumerate() {
+                    let val = u16::from_le_bytes([raw[2 + i * 2], raw[3 + i * 2]]);
+                    let clamped = clamp_dpi_for(val, dmin, dmax, dstep);
+                    st.x = clamped;
+                    st.y = clamped;
+                }
+                Ok(DpiConfig {
+                    stages,
+                    enabled_count,
+                    active_stage,
+                })
+            }
+            DriverKind::Telink3228C => {
+                let area = self.vision_ap_read_area(164, (slot.min(7) as u16) * 128)?;
+                let mut stages = [DpiStage { x: 800, y: 800 }; DPI_MAX_STAGES];
+                let mut enabled_count = 0u8;
+                for (i, st) in stages.iter_mut().enumerate() {
+                    let off = 14 + i * 9;
+                    if area[off] == 1 {
+                        enabled_count += 1;
+                    }
+                    let x = u16::from_le_bytes([area[off + 2], area[off + 3]]).saturating_add(1);
+                    let y = u16::from_le_bytes([area[off + 4], area[off + 5]]).saturating_add(1);
+                    st.x = clamp_dpi_for(x, dmin, dmax, dstep);
+                    st.y = clamp_dpi_for(y, dmin, dmax, dstep);
+                }
+                let enabled_count = enabled_count.clamp(1, DPI_MAX_STAGES as u8);
+                let active_stage = area[12].min(enabled_count - 1);
+                Ok(DpiConfig {
+                    stages,
+                    enabled_count,
+                    active_stage,
+                })
+            }
+        }
     }
 
     pub fn write_dpi_stage(
@@ -294,94 +688,308 @@ impl Vt3Device {
         x: u16,
         y: u16,
     ) -> Result<(), DeviceError> {
-        let idx = (stage_index as usize).min(DPI_MAX_STAGES - 1) as u32;
-        let x_clamped = clamp_dpi(x);
-        let y_clamped = clamp_dpi(y);
-        self.write_eeprom(addr_dpi_x_list(slot) + idx * 2, &x_clamped.to_le_bytes())?;
-        self.write_eeprom(addr_dpi_y_list(slot) + idx * 2, &y_clamped.to_le_bytes())?;
-        Ok(())
+        let idx = (stage_index as usize).min(DPI_MAX_STAGES - 1);
+        let (dmin, dmax, dstep) = (self.spec.dpi_min, self.spec.dpi_max, self.spec.dpi_step);
+        let xc = clamp_dpi_for(x, dmin, dmax, dstep);
+        let yc = if self.spec.independent_xy {
+            clamp_dpi_for(y, dmin, dmax, dstep)
+        } else {
+            xc
+        };
+
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                let b = l.base(slot);
+                self.write_eeprom_06(b + l.dpi_x_off + (idx as u32) * 2, &xc.to_le_bytes())?;
+                self.write_eeprom_06(b + l.dpi_y_off + (idx as u32) * 2, &yc.to_le_bytes())?;
+                Ok(())
+            }
+            DriverKind::Telink8273 => {
+                let mut raw = self.read_telink_ba(1592, 24)?;
+                let scaled = (xc / 50).to_le_bytes();
+                raw[idx * 2] = scaled[0];
+                raw[idx * 2 + 1] = scaled[1];
+                self.write_telink_ba(1592, &raw[..20])
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (slot.min(1) as u32) * 72;
+                let mut raw = self.read_telink_ba(base + 40, 16)?;
+                let bytes = xc.to_le_bytes();
+                raw[2 + idx * 2] = bytes[0];
+                raw[3 + idx * 2] = bytes[1];
+                self.write_telink_ba(base + 40, &raw)
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                let off = 14 + idx * 9;
+                let xb = xc.saturating_sub(1).to_le_bytes();
+                let yb = yc.saturating_sub(1).to_le_bytes();
+                area[off + 2] = xb[0];
+                area[off + 3] = xb[1];
+                area[off + 4] = yb[0];
+                area[off + 5] = yb[1];
+                self.vision_ap_write_area(165, base, &area)
+            }
+        }
     }
 
     pub fn write_active_dpi_stage(&self, slot: u8, stage_index: u8) -> Result<(), DeviceError> {
         let idx = stage_index.min((DPI_MAX_STAGES - 1) as u8);
-        self.write_eeprom(addr_dpi_cur(slot), &[idx])
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.dpi_cur_off, &[idx])
+            }
+            DriverKind::Telink8273 => {
+                let mut raw = self.read_telink_ba(1608, 4)?;
+                raw[0] = idx;
+                self.write_telink_ba(1608, &raw)
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (slot.min(1) as u32) * 72;
+                let mut raw = self.read_telink_ba(base + 40, 16)?;
+                raw[1] = idx;
+                self.write_telink_ba(base + 40, &raw)
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[12] = idx;
+                self.vision_ap_write_area(165, base, &area)
+            }
+        }
     }
 
     pub fn write_enabled_dpi_count(&self, slot: u8, count: u8) -> Result<(), DeviceError> {
         let c = count.clamp(1, DPI_MAX_STAGES as u8);
-        self.write_eeprom(addr_dpi_enable_gear(slot), &[c - 1])
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.dpi_enable_off, &[c - 1])
+            }
+            DriverKind::Telink8273 => {
+                let mut raw = self.read_telink_ba(1592, 24)?;
+                raw[14] = c - 1;
+                if raw[16] >= c {
+                    raw[16] = c - 1;
+                }
+                self.write_telink_ba(1592, &raw[..20])
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (slot.min(1) as u32) * 72;
+                let mut raw = self.read_telink_ba(base + 40, 16)?;
+                raw[0] = c - 1;
+                if raw[1] >= c {
+                    raw[1] = c - 1;
+                }
+                self.write_telink_ba(base + 40, &raw)
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                for i in 0..DPI_MAX_STAGES {
+                    let off = 14 + i * 9;
+                    area[off] = if (i as u8) < c { 1 } else { 0 };
+                }
+                if area[12] >= c {
+                    area[12] = c - 1;
+                }
+                self.vision_ap_write_area(165, base, &area)
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
-    // Performance, Polling Rate, Sensor Rotation & Hardware Toggles
+    // Performance, Polling Rate, Wireless RF, Sensor Rotation & Toggles
     // -------------------------------------------------------------------------
 
     pub fn read_performance_config(&self, slot: u8) -> Result<PerformanceConfig, DeviceError> {
-        // Global communication protocol register (`0x0060`): 0 = Turbo, 2 = Initial.
-        // Fall back gracefully if a wired-mode firmware doesn't answer the wireless protocol register.
-        let comm_protocol = self
-            .read_eeprom(ADDR_RF_PROTOCOL, 1)
-            .ok()
-            .and_then(|b| b.first().copied())
-            .map(CommProtocol::from_protocol)
-            .unwrap_or(CommProtocol::Turbo);
-        // Block 1 (8 bytes starting at +640):
-        // +0: reportRate, +1: keyScanRate, +4: silentHeight (LOD), +5: motionSync
-        let blk1 = self.read_eeprom(addr_polling_rate(slot), 8)?;
-        // Block 2 (6 bytes starting at +704):
-        // +0: pressDebounce, +1: releaseDebounce, +2: sleepTime, +3: linear|ripple, +4: sensorAngle(i8), +5: glass
-        let blk2 = self.read_eeprom(addr_debounce_press(slot), 6)?;
-        // Block 3 (+728): rfBoostSwitch (0 = Adaptive, 1 = Max RF)
-        let rf_strategy = self
-            .read_eeprom(addr_rf_strategy(slot), 1)
-            .ok()
-            .and_then(|b| b.first().copied())
-            .map(RfStrategy::from_protocol)
-            .unwrap_or(RfStrategy::Adaptive);
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                let b = l.base(slot);
+                let comm_protocol = if self.spec.supports_comm_protocol {
+                    self.read_eeprom_06(ADDR_RF_PROTOCOL, 1)
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .map(CommProtocol::from_protocol)
+                        .unwrap_or(CommProtocol::Turbo)
+                } else {
+                    CommProtocol::Turbo
+                };
+                let blk1 = self.read_eeprom_06(b + l.polling_rate_off, 8)?;
+                let blk2 = self.read_eeprom_06(b + l.debounce_press_off, 6)?;
+                let rf_strategy = if self.spec.supports_rf_strategy {
+                    self.read_eeprom_06(b + l.rf_strategy_off, 1)
+                        .ok()
+                        .and_then(|v| v.first().copied())
+                        .map(RfStrategy::from_protocol)
+                        .unwrap_or(RfStrategy::Adaptive)
+                } else {
+                    RfStrategy::Adaptive
+                };
 
-        let polling_rate = PollingRate::from_protocol(blk1[0]).unwrap_or(PollingRate::Hz1000);
-        let lod_step = blk1[4].clamp(1, 11);
-        let motion_sync = blk1[5] != 0;
+                let polling_rate = if l.ch584_polling_codes {
+                    PollingRate::from_ch584(blk1[0]).unwrap_or(PollingRate::Hz1000)
+                } else {
+                    PollingRate::from_protocol(blk1[0]).unwrap_or(PollingRate::Hz1000)
+                };
+                let lod_step = blk1[4].clamp(1, 11);
+                let motion_sync = blk1[5] != 0;
 
-        let debounce_press_ms = blk2[0].min(DEBOUNCE_MAX_MS);
-        let debounce_release_ms = blk2[1].min(DEBOUNCE_MAX_MS);
-        let sleep_time_min = blk2[2];
-        let (angle_snapping, ripple_control) = decode_linear_ripple(blk2[3]);
-        let sensor_angle = (blk2[4] as i8).clamp(SENSOR_ANGLE_MIN, SENSOR_ANGLE_MAX);
+                let debounce_press_ms = blk2[0].min(DEBOUNCE_MAX_MS);
+                let debounce_release_ms = blk2[1].min(DEBOUNCE_MAX_MS);
+                let sleep_time_min = blk2[2];
+                let (angle_snapping, ripple_control) = decode_linear_ripple(blk2[3]);
+                let sensor_angle = (blk2[4] as i8).clamp(SENSOR_ANGLE_MIN, SENSOR_ANGLE_MAX);
 
-        Ok(PerformanceConfig {
-            polling_rate,
-            rf_strategy,
-            comm_protocol,
-            lod_step,
-            motion_sync,
-            angle_snapping,
-            ripple_control,
-            sensor_angle,
-            debounce_press_ms,
-            debounce_release_ms,
-            sleep_time_min,
-        })
+                Ok(PerformanceConfig {
+                    polling_rate,
+                    rf_strategy,
+                    comm_protocol,
+                    lod_step,
+                    motion_sync,
+                    angle_snapping,
+                    ripple_control,
+                    sensor_angle,
+                    debounce_press_ms,
+                    debounce_release_ms,
+                    sleep_time_min,
+                })
+            }
+            DriverKind::Telink8273 => {
+                let raw = self.read_telink_ba(1584, 8)?;
+                let byte = if self.mode == ConnectionMode::Wireless {
+                    raw[1]
+                } else {
+                    raw[0]
+                };
+                Ok(PerformanceConfig {
+                    polling_rate: PollingRate::from_protocol(byte).unwrap_or(PollingRate::Hz1000),
+                    ..Default::default()
+                })
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (slot.min(1) as u32) * 72;
+                let raw = self.read_telink_ba(base + 36, 4)?;
+                Ok(PerformanceConfig {
+                    polling_rate: PollingRate::from_protocol(raw[0]).unwrap_or(PollingRate::Hz500),
+                    ..Default::default()
+                })
+            }
+            DriverKind::Telink3228C => {
+                let area = self.vision_ap_read_area(164, (slot.min(7) as u16) * 128)?;
+                let polling_rate =
+                    PollingRate::from_3228c(area[11]).unwrap_or(PollingRate::Hz1000);
+                let sleep_time_min = if area[77] == 250 {
+                    SLEEP_TIME_OFF
+                } else {
+                    area[77].saturating_add(5)
+                };
+                Ok(PerformanceConfig {
+                    polling_rate,
+                    rf_strategy: RfStrategy::from_protocol(area[90]),
+                    comm_protocol: CommProtocol::Turbo,
+                    lod_step: area[78].saturating_add(1).clamp(1, 11),
+                    motion_sync: area[81] != 0,
+                    angle_snapping: area[79] != 0,
+                    ripple_control: area[80] != 0,
+                    sensor_angle: (area[82] as i16 - 30).clamp(-30, 30) as i8,
+                    debounce_press_ms: area[92].saturating_sub(2).min(DEBOUNCE_MAX_MS),
+                    debounce_release_ms: area[93].saturating_sub(2).min(DEBOUNCE_MAX_MS),
+                    sleep_time_min,
+                })
+            }
+        }
     }
 
     pub fn write_polling_rate(&self, slot: u8, rate: PollingRate) -> Result<(), DeviceError> {
-        self.write_eeprom(addr_polling_rate(slot), &[rate.to_protocol()])
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                let code = if l.ch584_polling_codes {
+                    rate.to_ch584()
+                } else {
+                    rate.to_protocol()
+                };
+                self.write_eeprom_06(l.base(slot) + l.polling_rate_off, &[code])
+            }
+            DriverKind::Telink8273 => {
+                let raw = self.read_telink_ba(1584, 8)?;
+                let code = rate.to_protocol();
+                self.write_telink_ba(1584, &[code, code, raw[2], raw[3]])
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (slot.min(1) as u32) * 72;
+                let mut raw = self.read_telink_ba(base + 36, 4)?;
+                raw[0] = rate.to_protocol();
+                self.write_telink_ba(base + 36, &raw)
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[11] = rate.to_3228c();
+                self.vision_ap_write_area(165, base, &area)
+            }
+        }
     }
 
     pub fn write_rf_strategy(&self, slot: u8, strategy: RfStrategy) -> Result<(), DeviceError> {
-        self.write_eeprom(addr_rf_strategy(slot), &[strategy.to_protocol()])
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.rf_strategy_off, &[strategy.to_protocol()])
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[90] = strategy.to_protocol();
+                self.vision_ap_write_area(165, base, &area)
+            }
+            _ => Err(DeviceError::Unsupported("Wireless RF Strategy")),
+        }
     }
 
     pub fn write_comm_protocol(&self, protocol: CommProtocol) -> Result<(), DeviceError> {
-        self.write_eeprom(ADDR_RF_PROTOCOL, &[protocol.to_protocol()])
+        match self.spec.driver {
+            DriverKind::Nrf54L => self.write_eeprom_06(ADDR_RF_PROTOCOL, &[protocol.to_protocol()]),
+            _ => Err(DeviceError::Unsupported("Communication Protocol Settings")),
+        }
     }
 
     pub fn write_lod_step(&self, slot: u8, lod_step: u8) -> Result<(), DeviceError> {
-        self.write_eeprom(addr_silent_height(slot), &[lod_step.clamp(1, 11)])
+        let clamped = lod_step.clamp(1, 11);
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.lod_off, &[clamped])
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[78] = clamped - 1;
+                self.vision_ap_write_area(165, base, &area)
+            }
+            _ => Err(DeviceError::Unsupported("Lift-Off Distance")),
+        }
     }
 
     pub fn write_motion_sync(&self, slot: u8, enabled: bool) -> Result<(), DeviceError> {
-        self.write_eeprom(addr_motion_sync(slot), &[u8::from(enabled)])
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.motion_sync_off, &[u8::from(enabled)])
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[81] = u8::from(enabled);
+                self.vision_ap_write_area(165, base, &area)
+            }
+            _ => Err(DeviceError::Unsupported("Motion Sync")),
+        }
     }
 
     pub fn write_linear_ripple(
@@ -390,21 +998,72 @@ impl Vt3Device {
         angle_snapping: bool,
         ripple_control: bool,
     ) -> Result<(), DeviceError> {
-        let byte = encode_linear_ripple(angle_snapping, ripple_control);
-        self.write_eeprom(addr_linear_ripple(slot), &[byte])
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                let byte = encode_linear_ripple(angle_snapping, ripple_control);
+                self.write_eeprom_06(l.base(slot) + l.linear_ripple_off, &[byte])
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[79] = u8::from(angle_snapping);
+                area[80] = u8::from(ripple_control);
+                self.vision_ap_write_area(165, base, &area)
+            }
+            _ => Err(DeviceError::Unsupported("Angle Snapping / Ripple Control")),
+        }
     }
 
     pub fn write_sensor_angle(&self, slot: u8, angle: i8) -> Result<(), DeviceError> {
         let clamped = angle.clamp(SENSOR_ANGLE_MIN, SENSOR_ANGLE_MAX);
-        self.write_eeprom(addr_sensor_angle(slot), &[clamped as u8])
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.sensor_angle_off, &[clamped as u8])
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[82] = (clamped as i16 + 30) as u8;
+                self.vision_ap_write_area(165, base, &area)
+            }
+            _ => Err(DeviceError::Unsupported("Sensor Rotation")),
+        }
     }
 
     pub fn write_debounce_press(&self, slot: u8, ms: u8) -> Result<(), DeviceError> {
-        self.write_eeprom(addr_debounce_press(slot), &[ms.min(DEBOUNCE_MAX_MS)])
+        let clamped = ms.min(DEBOUNCE_MAX_MS);
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.debounce_press_off, &[clamped])
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[92] = clamped.saturating_add(2);
+                self.vision_ap_write_area(165, base, &area)
+            }
+            _ => Err(DeviceError::Unsupported("Press Debounce")),
+        }
     }
 
     pub fn write_debounce_release(&self, slot: u8, ms: u8) -> Result<(), DeviceError> {
-        self.write_eeprom(addr_debounce_release(slot), &[ms.min(DEBOUNCE_MAX_MS)])
+        let clamped = ms.min(DEBOUNCE_MAX_MS);
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.debounce_release_off, &[clamped])
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[93] = clamped.saturating_add(2);
+                self.vision_ap_write_area(165, base, &area)
+            }
+            _ => Err(DeviceError::Unsupported("Release Debounce")),
+        }
     }
 
     pub fn write_sleep_time(&self, slot: u8, minutes: u8) -> Result<(), DeviceError> {
@@ -413,7 +1072,23 @@ impl Vt3Device {
         } else {
             minutes.clamp(SLEEP_TIME_MIN_MIN, SLEEP_TIME_MAX_MIN)
         };
-        self.write_eeprom(addr_sleep_time(slot), &[value])
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                self.write_eeprom_06(l.base(slot) + l.sleep_time_off, &[value])
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let mut area = self.vision_ap_read_area(164, base)?;
+                area[77] = if value == SLEEP_TIME_OFF {
+                    250
+                } else {
+                    value.clamp(5, 120).saturating_sub(5)
+                };
+                self.vision_ap_write_area(165, base, &area)
+            }
+            _ => Err(DeviceError::Unsupported("Wireless Sleep Timer")),
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -423,13 +1098,58 @@ impl Vt3Device {
     pub fn read_button_map(
         &self,
         slot: u8,
-    ) -> Result<[(PhysicalButton, ButtonAction); 10], DeviceError> {
-        let mut out = [(PhysicalButton::Left, ButtonAction::Default); 10];
-        for (i, button) in PhysicalButton::ALL.iter().enumerate() {
-            let idx = button.hardware_index();
-            let raw = self.read_eeprom(addr_button(slot, idx), 4)?;
-            let bytes = [raw[0], raw[1], raw[2], raw[3]];
-            out[i] = (*button, decode_button_action(bytes, idx));
+    ) -> Result<Vec<(PhysicalButton, ButtonAction)>, DeviceError> {
+        let mut out = Vec::with_capacity(self.spec.buttons.len());
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                let b = l.base(slot);
+                for &button in self.spec.buttons {
+                    let idx = button.hardware_index();
+                    let raw = self.read_eeprom_06(b + (idx as u32) * 4, 4)?;
+                    let action = decode_button_action([raw[0], raw[1], raw[2], raw[3]], idx);
+                    out.push((button, action));
+                }
+            }
+            DriverKind::Telink8273 => {
+                for &button in self.spec.buttons {
+                    let idx = button.hardware_index();
+                    let raw = self.read_telink_ba(1536 + (idx as u32) * 4, 4)?;
+                    let action = decode_telink_8273_button([raw[0], raw[1], raw[2], raw[3]], idx);
+                    out.push((button, action));
+                }
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (slot.min(1) as u32) * 72;
+                for &button in self.spec.buttons {
+                    let idx = button.hardware_index();
+                    if let Some(pos) = telink_8373_key_slot(idx) {
+                        let raw = self.read_telink_ba(base + (pos as u32) * 4, 4)?;
+                        let action =
+                            decode_telink_8273_button([raw[0], raw[1], raw[2], raw[3]], idx);
+                        out.push((button, action));
+                    }
+                }
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let area = self.vision_ap_read_area(167, base)?;
+                for &button in self.spec.buttons {
+                    let idx = button.hardware_index();
+                    let action = if let Some(key_slot) = vision_ap_key_slot(idx) {
+                        let off = key_slot * 4;
+                        decode_vision_ap_button([
+                            area[off],
+                            area[off + 1],
+                            area[off + 2],
+                            area[off + 3],
+                        ])
+                    } else {
+                        ButtonAction::Default
+                    };
+                    out.push((button, action));
+                }
+            }
         }
         Ok(out)
     }
@@ -441,12 +1161,40 @@ impl Vt3Device {
         action: ButtonAction,
     ) -> Result<(), DeviceError> {
         let idx = button.hardware_index();
-        let bytes = encode_button_action(action, idx);
-        self.write_eeprom(addr_button(slot, idx), &bytes)
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let l = self.eeprom06_layout();
+                let bytes = encode_button_action(action, idx);
+                self.write_eeprom_06(l.base(slot) + (idx as u32) * 4, &bytes)
+            }
+            DriverKind::Telink8273 => {
+                let bytes = encode_telink_8273_button(action, idx);
+                self.write_telink_ba(1536 + (idx as u32) * 4, &bytes)
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (slot.min(1) as u32) * 72;
+                let Some(pos) = telink_8373_key_slot(idx) else {
+                    return Err(DeviceError::Unsupported("Button index"));
+                };
+                let bytes = encode_telink_8273_button(action, idx);
+                self.write_telink_ba(base + (pos as u32) * 4, &bytes)
+            }
+            DriverKind::Telink3228C => {
+                let base = (slot.min(7) as u16) * 128;
+                let Some(key_slot) = vision_ap_key_slot(idx) else {
+                    return Err(DeviceError::Unsupported("Button index"));
+                };
+                let mut area = self.vision_ap_read_area(167, base)?;
+                let encoded = encode_vision_ap_button(action);
+                let off = key_slot * 4;
+                area[off..off + 4].copy_from_slice(&encoded);
+                self.vision_ap_write_area(168, base, &area)
+            }
+        }
     }
 
     pub fn reset_all_buttons(&self, slot: u8) -> Result<(), DeviceError> {
-        for button in PhysicalButton::ALL {
+        for &button in self.spec.buttons {
             self.write_button_action(slot, button, button.default_action())?;
         }
         Ok(())
@@ -465,8 +1213,14 @@ impl Vt3Device {
         let dpi = self.read_dpi_config(active_profile)?;
         let performance = self.read_performance_config(active_profile)?;
         let buttons = self.read_button_map(active_profile)?;
+        let telemetry = match telemetry {
+            Some(t) => Some(t),
+            None => self.query_active_battery().ok().flatten(),
+        };
 
         Ok(DeviceSnapshot {
+            spec: self.spec,
+            pid: self.pid,
             connection_mode: self.mode,
             active_profile,
             profiles,
@@ -478,29 +1232,218 @@ impl Vt3Device {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Telink 8273 / 8373 & Vision AP Button Codecs
+// -----------------------------------------------------------------------------
+
+fn telink_8373_key_slot(hw_idx: u8) -> Option<u8> {
+    match hw_idx {
+        0 => Some(0),
+        1 => Some(1),
+        2 => Some(2),
+        4 => Some(3),
+        5 => Some(4),
+        6 => Some(5),
+        9 => Some(6),
+        10 => Some(7),
+        _ => None,
+    }
+}
+
+fn decode_telink_8273_button(bytes: [u8; 4], button_index: u8) -> ButtonAction {
+    match bytes[0] {
+        2 => ButtonAction::KeyCombo {
+            modifiers: bytes[2],
+            key1: bytes[3],
+            key2: 0,
+        },
+        _ => decode_button_action(bytes, button_index),
+    }
+}
+
+fn encode_telink_8273_button(action: ButtonAction, button_index: u8) -> [u8; 4] {
+    match action {
+        ButtonAction::KeyCombo {
+            modifiers, key1, ..
+        } => [2, 0, modifiers, key1],
+        ButtonAction::Mouse { mask, double_click } => [3, 0, mask, u8::from(double_click)],
+        other => encode_button_action(other, button_index),
+    }
+}
+
+fn vision_ap_key_slot(hw_idx: u8) -> Option<usize> {
+    match hw_idx {
+        0 => Some(0),
+        1 => Some(2),
+        2 => Some(1),
+        3 => Some(5),
+        4 => Some(6),
+        5 => Some(4),
+        6 => Some(3),
+        9 => Some(8),
+        10 => Some(9),
+        13 => Some(7),
+        _ => None,
+    }
+}
+
+fn decode_vision_ap_button(b: [u8; 4]) -> ButtonAction {
+    match b[0] {
+        1 => {
+            if b[1] == 0 {
+                ButtonAction::Disable
+            } else {
+                let mask = match b[1] {
+                    1 => MouseButtonMask::LEFT,
+                    2 => MouseButtonMask::RIGHT,
+                    4 => MouseButtonMask::MIDDLE,
+                    8 => MouseButtonMask::BACK,
+                    16 => MouseButtonMask::FORWARD,
+                    _ => b[1] & 0x1F,
+                };
+                ButtonAction::Mouse {
+                    mask,
+                    double_click: false,
+                }
+            }
+        }
+        2 => ButtonAction::HorizontalWheel {
+            direction: if b[2] == 255 {
+                WheelDirection::DownOrRight
+            } else {
+                WheelDirection::UpOrLeft
+            },
+        },
+        3 => ButtonAction::VerticalWheel {
+            direction: if b[2] == 255 {
+                WheelDirection::DownOrRight
+            } else {
+                WheelDirection::UpOrLeft
+            },
+        },
+        4 => match b[1] {
+            1 => ButtonAction::Dpi(DpiAction::CycleUp),
+            2 => ButtonAction::Dpi(DpiAction::Increase),
+            3 => ButtonAction::Dpi(DpiAction::Decrease),
+            4 => ButtonAction::Dpi(DpiAction::CycleDown),
+            _ => ButtonAction::Raw(b),
+        },
+        5 => ButtonAction::Special {
+            action: SpecialAction::Fire,
+            fire_type: u8::from(b[2] != 2),
+        },
+        6 => ButtonAction::Diy(DiyAction::PollingRateSwitch),
+        7 => ButtonAction::Keyboard { hid_key: b[1] },
+        9 | 10 => ButtonAction::Media {
+            consumer_code: u16::from_le_bytes([b[1], b[2]]),
+        },
+        13 => ButtonAction::KeyCombo {
+            modifiers: b[1],
+            key1: b[2],
+            key2: b[3],
+        },
+        14 => ButtonAction::Special {
+            action: SpecialAction::Sniper,
+            fire_type: 0,
+        },
+        16 if b[1] == 3 => ButtonAction::Diy(DiyAction::ProfileCycle),
+        _ => ButtonAction::Default,
+    }
+}
+
+fn encode_vision_ap_button(action: ButtonAction) -> [u8; 4] {
+    match action {
+        ButtonAction::Disable => [1, 0, 0, 0],
+        ButtonAction::Mouse { mask, .. } => [1, mask & 0x1F, 0, 0],
+        ButtonAction::HorizontalWheel { direction } => [
+            2,
+            0,
+            if direction == WheelDirection::DownOrRight {
+                255
+            } else {
+                1
+            },
+            0,
+        ],
+        ButtonAction::VerticalWheel { direction } => [
+            3,
+            0,
+            if direction == WheelDirection::DownOrRight {
+                255
+            } else {
+                1
+            },
+            0,
+        ],
+        ButtonAction::Dpi(dpi) => {
+            let code = match dpi {
+                DpiAction::CycleUp => 1,
+                DpiAction::Increase => 2,
+                DpiAction::Decrease => 3,
+                DpiAction::CycleDown => 4,
+            };
+            [4, code, 0, 0]
+        }
+        ButtonAction::Special {
+            action: SpecialAction::Fire,
+            fire_type,
+        } => [5, 0, if fire_type == 0 { 2 } else { 3 }, 0],
+        ButtonAction::Special {
+            action: SpecialAction::Sniper,
+            ..
+        } => [14, 0, 0, 0],
+        ButtonAction::Diy(DiyAction::PollingRateSwitch) => [6, 0, 0, 0],
+        ButtonAction::Diy(DiyAction::ProfileCycle) => [16, 3, 0, 0],
+        ButtonAction::Keyboard { hid_key } => [7, hid_key, 0, 0],
+        ButtonAction::Media { consumer_code } => {
+            let [lo, hi] = consumer_code.to_le_bytes();
+            [9, lo, hi, 0]
+        }
+        ButtonAction::KeyCombo {
+            modifiers,
+            key1,
+            key2,
+        } => [13, modifiers, key1, key2],
+        ButtonAction::Default => [0, 0, 0, 0],
+        ButtonAction::Raw(b) => b,
+    }
+}
+
 /// Read-only diagnostic probe for `--probe` CLI verification.
 pub fn run_cli_probe() -> Result<(), DeviceError> {
     let mut api = HidApi::new()?;
-    println!("Scanning for Rapoo VT3 Gen 2 (VID=0x{:04X}, PIDs=0x{:04X}/0x{:04X})...",
-        RAPOO_VID, VT3_GEN2_PID_WIRELESS, VT3_GEN2_PID_WIRED);
+    println!("Scanning for supported Rapoo mice (VID=0x{:04X})...", RAPOO_VID);
 
-    let dev = Vt3Device::open(&mut api)?;
+    let dev = RapooDevice::open(&mut api)?;
     println!(
-        "Connected: {} (PID 0x{:04X}, path: {})",
+        "Connected: Rapoo {} ({}, driver {}, PID 0x{:04X}, path: {})",
+        dev.spec().model,
         dev.mode().label(),
+        dev.spec().driver.label(),
         dev.pid(),
         dev.path()
     );
 
     let snap = dev.read_full_snapshot(None)?;
-    println!("\nActive Profile: Slot {} ({})", snap.active_profile + 1, snap.profiles[snap.active_profile as usize].name);
+    println!(
+        "\nActive Profile: Slot {} ({})",
+        snap.active_profile + 1,
+        snap.profiles[snap.active_profile as usize].name
+    );
     println!("Profiles:");
     for p in &snap.profiles {
         let marker = if p.index == snap.active_profile { "*" } else { " " };
         println!("  [{}] Slot {}: {}", marker, p.index + 1, p.name);
     }
 
-    println!("\nDPI Stages (enabled: {}, active: Stage {}):", snap.dpi.enabled_count, snap.dpi.active_stage + 1);
+    println!(
+        "\nDPI Stages (range {}–{} step {}, enabled: {}, active: Stage {}):",
+        snap.spec.dpi_min,
+        snap.spec.dpi_max,
+        snap.spec.dpi_step,
+        snap.dpi.enabled_count,
+        snap.dpi.active_stage + 1
+    );
     for (i, st) in snap.dpi.stages.iter().enumerate() {
         let active = if i as u8 == snap.dpi.active_stage { "<-- active" } else { "" };
         let enabled = if (i as u8) < snap.dpi.enabled_count { "ON " } else { "OFF" };
@@ -510,47 +1453,67 @@ pub fn run_cli_probe() -> Result<(), DeviceError> {
     let perf = snap.performance;
     println!("\nPerformance & Sensor:");
     println!("  Polling Rate:     {}", perf.polling_rate);
-    println!("  RF Strategy:      {}", perf.rf_strategy.label());
-    println!("  Comm Protocol:    {}", perf.comm_protocol.label());
-    println!("  Lift-Off Dist:    {:.1} mm (step {})", perf.lod_mm(), perf.lod_step);
-    println!("  Sensor Rotation:  {} deg", perf.sensor_angle);
-    println!("  Motion Sync:      {}", perf.motion_sync);
-    println!("  Angle Snapping:   {}", perf.angle_snapping);
-    println!("  Ripple Control:   {}", perf.ripple_control);
-    println!("  Debounce Press:   {} ms", perf.debounce_press_ms);
-    println!("  Debounce Release: {} ms", perf.debounce_release_ms);
-    if perf.sleep_time_min == SLEEP_TIME_OFF {
-        println!("  Sleep Timer:      Off");
-    } else {
-        println!("  Sleep Timer:      {} min", perf.sleep_time_min);
+    if snap.spec.supports_rf_strategy {
+        println!("  RF Strategy:      {}", perf.rf_strategy.label());
     }
-
-    println!("\nButton Mappings:");
-    for (btn, act) in &snap.buttons {
-        println!("  {:14} (idx {:2}): {}", btn.label(), btn.hardware_index(), act.display_label());
+    if snap.spec.supports_comm_protocol {
+        println!("  Comm Protocol:    {}", perf.comm_protocol.label());
     }
-
-    println!("\nWaiting up to 4 seconds for passive telemetry (Report ID 0x07)...");
-    let start = Instant::now();
-    let mut got_telemetry = false;
-    while start.elapsed() < Duration::from_secs(4) {
-        if let Some(t) = dev.poll_telemetry(250)? {
-            println!(
-                "Telemetry: Battery {}% ({}) | Active DPI Stage {} ({}x{}) | Polling {:?} | RF Connected {:?}",
-                t.battery_percent,
-                t.battery_status.label(),
-                t.active_dpi_stage + 1,
-                t.active_x_dpi,
-                t.active_y_dpi,
-                t.polling_rate,
-                t.rf_connected
-            );
-            got_telemetry = true;
-            break;
+    if let Some(min_tenths) = snap.spec.lod_min_tenths {
+        println!(
+            "  Lift-Off Dist:    {:.1} mm (step {})",
+            perf.lod_mm_for(min_tenths),
+            perf.lod_step
+        );
+    }
+    if snap.spec.supports_sensor_tuning {
+        println!("  Sensor Rotation:  {} deg", perf.sensor_angle);
+        println!("  Motion Sync:      {}", perf.motion_sync);
+        println!("  Angle Snapping:   {}", perf.angle_snapping);
+        println!("  Ripple Control:   {}", perf.ripple_control);
+        println!("  Debounce Press:   {} ms", perf.debounce_press_ms);
+        println!("  Debounce Release: {} ms", perf.debounce_release_ms);
+        if perf.sleep_time_min == SLEEP_TIME_OFF {
+            println!("  Sleep Timer:      Off");
+        } else {
+            println!("  Sleep Timer:      {} min", perf.sleep_time_min);
         }
     }
-    if !got_telemetry {
-        println!("No passive 0x07 packet arrived in 4s (move mouse or press DPI button to trigger).");
+
+    println!("\nButton Mappings ({} buttons):", snap.buttons.len());
+    for (btn, act) in &snap.buttons {
+        println!("  {:18} (idx {:2}): {}", btn.label(), btn.hardware_index(), act.display_label());
+    }
+
+    if let Some(t) = snap.telemetry {
+        println!(
+            "\nBattery: {}% ({})",
+            t.battery_percent,
+            t.battery_status.label()
+        );
+    } else {
+        println!("\nWaiting up to 4 seconds for passive telemetry...");
+        let start = Instant::now();
+        let mut got_telemetry = false;
+        while start.elapsed() < Duration::from_secs(4) {
+            if let Some(t) = dev.poll_telemetry(250)? {
+                println!(
+                    "Telemetry: Battery {}% ({}) | Active DPI Stage {} ({}x{}) | Polling {:?} | RF Connected {:?}",
+                    t.battery_percent,
+                    t.battery_status.label(),
+                    t.active_dpi_stage + 1,
+                    t.active_x_dpi,
+                    t.active_y_dpi,
+                    t.polling_rate,
+                    t.rf_connected
+                );
+                got_telemetry = true;
+                break;
+            }
+        }
+        if !got_telemetry {
+            println!("No passive telemetry packet arrived in 4s (move mouse or press DPI button to trigger).");
+        }
     }
 
     Ok(())
