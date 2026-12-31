@@ -15,6 +15,12 @@ pub const VENDOR_USAGE_PAGE: u16 = 0xFF00;
 /// Secondary configuration/telemetry Usage ID (matches AHUB `type: "default"` filter).
 pub const VENDOR_USAGE_CONFIG: u16 = 0x0002;
 
+/// Output command collection Usage ID on split-TLC interfaces (Report `0x06` / `0xBA`).
+pub const VENDOR_USAGE_OUTPUT: u16 = 0x000E;
+
+/// Feature ACK collection Usage ID on split-TLC interfaces (Report `0x08`).
+pub const VENDOR_USAGE_FEATURE: u16 = 0x000F;
+
 /// HID Report IDs on interface 1 (`0xFF00:0x0002`).
 pub const REPORT_ID_COMMAND: u8 = 0x06;
 pub const REPORT_ID_TELEMETRY: u8 = 0x07;
