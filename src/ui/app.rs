@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -53,6 +54,11 @@ pub struct RapooApp {
     pub kb_modifiers: u8,
     pub slider_bounds: SliderBoundsMap,
     pub active_drag: Option<ActiveSliderDrag>,
+    focus_handle: FocusHandle,
+    manual_cmd_layout: Rc<RefCell<Option<TextLayout>>>,
+    manual_cmd_selection: Option<(usize, usize)>,
+    manual_cmd_selecting: bool,
+    manual_cmd_copied_until: Option<Instant>,
     pub status_notice: Option<String>,
     pub status_error: Option<String>,
     pub disconnect_reason: Option<String>,
@@ -89,6 +95,11 @@ impl RapooApp {
             kb_modifiers: 0,
             slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             active_drag: None,
+            focus_handle: cx.focus_handle(),
+            manual_cmd_layout: Rc::new(RefCell::new(None)),
+            manual_cmd_selection: None,
+            manual_cmd_selecting: false,
+            manual_cmd_copied_until: None,
             status_notice: Some("Scanning for supported Rapoo mice…".to_string()),
             status_error: None,
             disconnect_reason: None,
@@ -113,6 +124,140 @@ impl RapooApp {
         match self.active_drag {
             Some(drag) if drag.kind == kind => drag.preview_value,
             _ => fallback,
+        }
+    }
+
+    fn manual_cmd_selected_range(&self, text: &str) -> Option<Range<usize>> {
+        let (a, b) = self.manual_cmd_selection?;
+        let mut start = a.min(b).min(text.len());
+        let mut end = a.max(b).min(text.len());
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        (start < end).then_some(start..end)
+    }
+
+    fn manual_cmd_index_for_pos(&self, pos: Point<Pixels>, text: &str) -> Option<usize> {
+        let layout_ref = self.manual_cmd_layout.borrow();
+        let layout = layout_ref.as_ref()?;
+        let raw = match layout.index_for_position(pos) {
+            Ok(i) | Err(i) => i,
+        };
+        let mut idx = raw.min(text.len());
+        while idx > 0 && !text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        Some(idx)
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: String, notice: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        #[cfg(target_os = "linux")]
+        cx.write_to_primary(ClipboardItem::new_string(text));
+        self.manual_cmd_copied_until = Some(Instant::now() + Duration::from_secs(2));
+        self.status_notice = Some(notice.to_string());
+        cx.notify();
+    }
+
+    fn begin_manual_cmd_select(
+        &mut self,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = self
+            .permission_blocked
+            .as_ref()
+            .map(|b| b.manual_command.clone())
+        else {
+            return;
+        };
+        window.focus(&self.focus_handle, cx);
+        if ev.click_count >= 2 {
+            self.manual_cmd_selection = Some((0, cmd.len()));
+            self.manual_cmd_selecting = false;
+            #[cfg(target_os = "linux")]
+            cx.write_to_primary(ClipboardItem::new_string(cmd));
+            cx.notify();
+            return;
+        }
+        if let Some(idx) = self.manual_cmd_index_for_pos(ev.position, &cmd) {
+            self.manual_cmd_selection = Some((idx, idx));
+            self.manual_cmd_selecting = true;
+            cx.notify();
+        }
+    }
+
+    fn update_manual_cmd_select(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.manual_cmd_selecting {
+            return;
+        }
+        let Some(cmd) = self
+            .permission_blocked
+            .as_ref()
+            .map(|b| b.manual_command.clone())
+        else {
+            self.manual_cmd_selecting = false;
+            return;
+        };
+        if let (Some((anchor, prev_head)), Some(idx)) = (
+            self.manual_cmd_selection,
+            self.manual_cmd_index_for_pos(pos, &cmd),
+        ) && idx != prev_head
+        {
+            self.manual_cmd_selection = Some((anchor, idx));
+            cx.notify();
+        }
+    }
+
+    fn finish_manual_cmd_select(&mut self, cx: &mut Context<Self>) {
+        if !self.manual_cmd_selecting {
+            return;
+        }
+        self.manual_cmd_selecting = false;
+        #[cfg(target_os = "linux")]
+        if let Some(cmd) = self
+            .permission_blocked
+            .as_ref()
+            .map(|b| b.manual_command.clone())
+            && let Some(range) = self.manual_cmd_selected_range(&cmd)
+        {
+            cx.write_to_primary(ClipboardItem::new_string(cmd[range].to_string()));
+        }
+        cx.notify();
+    }
+
+    fn handle_manual_cmd_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(cmd) = self
+            .permission_blocked
+            .as_ref()
+            .map(|b| b.manual_command.clone())
+        else {
+            return;
+        };
+        let mods = &ev.keystroke.modifiers;
+        let primary = mods.control || mods.platform;
+        if !primary {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "c" | "C" => {
+                let to_copy = match self.manual_cmd_selected_range(&cmd) {
+                    Some(range) => cmd[range].to_string(),
+                    None => cmd,
+                };
+                self.copy_text_to_clipboard(to_copy, "Copied terminal command to clipboard", cx);
+            }
+            "a" | "A" => {
+                self.manual_cmd_selection = Some((0, cmd.len()));
+                #[cfg(target_os = "linux")]
+                cx.write_to_primary(ClipboardItem::new_string(cmd));
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -232,6 +377,9 @@ impl RapooApp {
                     self.available_devices = devices;
                     self.telemetry = snapshot.telemetry;
                     self.permission_blocked = None;
+                    self.manual_cmd_selection = None;
+                    self.manual_cmd_selecting = false;
+                    self.manual_cmd_layout.borrow_mut().take();
                     self.installing_udev = false;
                     self.status_notice = Some(format!(
                         "Connected to Rapoo {} ({}) — Profile {}",
@@ -301,6 +449,12 @@ impl RapooApp {
                     self.status_error = Some(msg);
                 }
             }
+        }
+        if let Some(until) = self.manual_cmd_copied_until
+            && Instant::now() >= until
+        {
+            self.manual_cmd_copied_until = None;
+            changed = true;
         }
         if changed {
             cx.notify();
@@ -646,8 +800,27 @@ impl RapooApp {
         let blocked_clone = blocked.clone();
         let installing = self.installing_udev;
 
+        let manual_cmd = blocked.manual_command.clone();
+        let manual_cmd_for_btn = manual_cmd.clone();
+        let copied_recently = self
+            .manual_cmd_copied_until
+            .is_some_and(|until| Instant::now() < until);
+
+        let mut styled_cmd = StyledText::new(manual_cmd.clone());
+        if let Some(sel) = self.manual_cmd_selected_range(&manual_cmd) {
+            styled_cmd = styled_cmd.with_highlights([(
+                sel,
+                HighlightStyle {
+                    background_color: Some(Theme::accent().into()),
+                    color: Some(rgb(0xFFFFFF).into()),
+                    ..Default::default()
+                },
+            )]);
+        }
+        *self.manual_cmd_layout.borrow_mut() = Some(styled_cmd.layout().clone());
+
         let prompt = card()
-            .max_w(px(680.0))
+            .max_w(px(720.0))
             .p_6()
             .gap_4()
             .border_color(Theme::warning())
@@ -735,27 +908,64 @@ impl RapooApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .pt_2()
                     .border_t_1()
                     .border_color(Theme::border())
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Theme::text_muted())
-                            .child("Or install manually from a terminal (replug dongle/cable if needed):"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Theme::text_muted())
+                                    .child("Or install manually from a terminal (select + Ctrl+C, double-click, or use Copy):"),
+                            )
+                            .child(
+                                pill_button(
+                                    "copy-manual-cmd",
+                                    if copied_recently {
+                                        "Copied!"
+                                    } else {
+                                        "Copy Command"
+                                    },
+                                    copied_recently,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _win, cx| {
+                                    this.copy_text_to_clipboard(
+                                        manual_cmd_for_btn.clone(),
+                                        "Copied terminal command to clipboard",
+                                        cx,
+                                    );
+                                })),
+                            ),
                     )
                     .child(
                         div()
+                            .id("manual-udev-cmd-box")
+                            .track_focus(&self.focus_handle)
                             .p_2p5()
                             .rounded_md()
                             .bg(Theme::bg_canvas())
                             .border_1()
                             .border_color(Theme::border())
+                            .cursor(CursorStyle::IBeam)
                             .text_xs()
                             .text_color(Theme::text_secondary())
-                            .child(blocked.manual_command.clone()),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, win, cx| {
+                                    this.begin_manual_cmd_select(ev, win, cx);
+                                }),
+                            )
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _win, cx| {
+                                this.handle_manual_cmd_key_down(ev, cx);
+                            }))
+                            .child(styled_cmd),
                     ),
             );
 
@@ -909,17 +1119,20 @@ impl Render for RapooApp {
             .text_color(Theme::text_primary())
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
                 this.update_slider_drag(ev.position.x, cx);
+                this.update_manual_cmd_select(ev.position, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
                     this.commit_slider_drag(cx);
+                    this.finish_manual_cmd_select(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
                     this.commit_slider_drag(cx);
+                    this.finish_manual_cmd_select(cx);
                 }),
             )
             .child(self.render_header(cx))
