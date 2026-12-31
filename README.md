@@ -2,8 +2,6 @@
 
 A lightweight, native **Rust + GPUI** desktop application for directly configuring **Rapoo mice supported by [hub.rapoo.com](https://hub.rapoo.com)** (**93 models** across wired and 2.4 GHz wireless modes) on **Linux** and **Windows**.
 
-All configuration changes are written directly to the mouse's onboard EEPROM/flash via Rapoo's native USB HID protocols — no OS pointer acceleration tricks, and **no background process required** for settings to persist across disconnects or reboots.
-
 ## Supported Mice & Protocol Families
 
 Supports all **93 Rapoo mouse models** from `hub.rapoo.com` (plus a safe generic fallback for unreleased nRF54L mice):
@@ -38,13 +36,9 @@ Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers
 - **Windows**: `rust-rapoo-windows-x86_64.exe` (single-file portable executable, no installer)
 - **Checksums**: `SHA256SUMS.txt`
 
-You can also package the Linux AppImage locally after `cargo build --release`:
-```bash
-./scripts/build-appimage.sh
-./dist/rust-rapoo-x86_64.AppImage
-```
+## Building
 
-## Linux Setup
+### Linux Setup
 
 1. Build using the included **Dev Container** (`.devcontainer/devcontainer.json`, based on `mcr.microsoft.com/devcontainers/rust:latest`) or directly on a host with Rust installed:
    ```bash
@@ -60,7 +54,7 @@ You can also package the Linux AppImage locally after `cargo build --release`:
    ./target/release/rust-rapoo --probe
    ```
 
-## Windows Setup
+### Windows Setup
 
 Install the stable Rust MSVC toolchain (`rustup`), then build and run normally — `hidapi` uses the native Win32 HID API (no Zadig / WinUSB driver replacement needed):
 
