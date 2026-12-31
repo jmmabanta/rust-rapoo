@@ -1,0 +1,637 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+
+use crate::device::worker::{DeviceCommand, DeviceEvent, HidWorkerHandle, spawn_hid_worker};
+use crate::protocol::{DPI_MAX_STAGES, DeviceSnapshot, PhysicalButton, TelemetrySnapshot};
+use crate::ui::buttons_view::{ActionCategory, render_buttons_view};
+use crate::ui::dpi_view::render_dpi_view;
+use crate::ui::perf_view::render_perf_view;
+use crate::ui::slider::{
+    ActiveSliderDrag, SliderBoundsMap, SliderKind, ratio_from_x, value_from_ratio,
+};
+use crate::ui::theme::Theme;
+use crate::ui::widgets::{battery_badge, card, pill_button};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Dpi,
+    Performance,
+    Buttons,
+}
+
+impl ActiveTab {
+    pub const ALL: [Self; 3] = [Self::Dpi, Self::Performance, Self::Buttons];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dpi => "DPI Stages",
+            Self::Performance => "Performance",
+            Self::Buttons => "Button Mapping",
+        }
+    }
+}
+
+pub struct RapooApp {
+    worker: HidWorkerHandle,
+    pub snapshot: Option<DeviceSnapshot>,
+    pub telemetry: Option<TelemetrySnapshot>,
+    pub active_tab: ActiveTab,
+    pub independent_xy: bool,
+    pub selected_button: PhysicalButton,
+    pub button_category: ActionCategory,
+    pub kb_modifiers: u8,
+    pub slider_bounds: SliderBoundsMap,
+    pub active_drag: Option<ActiveSliderDrag>,
+    pub status_notice: Option<String>,
+    pub status_error: Option<String>,
+    pub disconnect_reason: Option<String>,
+    _poll_task: Task<()>,
+}
+
+impl RapooApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let worker = spawn_hid_worker();
+
+        // Lightweight async poller draining HID worker events onto the GPUI thread.
+        let poll_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let updated = this.update(cx, |app, cx| app.drain_worker_events(cx));
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            worker,
+            snapshot: None,
+            telemetry: None,
+            active_tab: ActiveTab::Dpi,
+            independent_xy: false,
+            selected_button: PhysicalButton::Left,
+            button_category: ActionCategory::Mouse,
+            kb_modifiers: 0,
+            slider_bounds: Rc::new(RefCell::new(HashMap::new())),
+            active_drag: None,
+            status_notice: Some("Scanning for Rapoo VT3 Gen 2…".to_string()),
+            status_error: None,
+            disconnect_reason: None,
+            _poll_task: poll_task,
+        }
+    }
+
+    pub fn send_command(&mut self, cmd: DeviceCommand, cx: &mut Context<Self>) {
+        self.status_error = None;
+        if let Err(err) = self.worker.tx.send(cmd) {
+            self.status_error = Some(format!("HID worker channel closed: {err}"));
+        }
+        cx.notify();
+    }
+
+    pub fn slider_preview_or(&self, kind: SliderKind, fallback: i32) -> i32 {
+        match self.active_drag {
+            Some(drag) if drag.kind == kind => drag.preview_value,
+            _ => fallback,
+        }
+    }
+
+    pub fn begin_slider_drag(
+        &mut self,
+        kind: SliderKind,
+        mouse_x: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.slider_bounds.borrow().get(&kind).copied() else {
+            return;
+        };
+        let ratio = ratio_from_x(bounds, mouse_x);
+        let value = value_from_ratio(kind, ratio);
+        self.active_drag = Some(ActiveSliderDrag {
+            kind,
+            preview_value: value,
+        });
+        cx.notify();
+    }
+
+    pub fn update_slider_drag(&mut self, mouse_x: Pixels, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.active_drag else {
+            return;
+        };
+        let Some(bounds) = self.slider_bounds.borrow().get(&drag.kind).copied() else {
+            return;
+        };
+        let ratio = ratio_from_x(bounds, mouse_x);
+        let next_val = value_from_ratio(drag.kind, ratio);
+        if next_val != drag.preview_value {
+            drag.preview_value = next_val;
+            self.active_drag = Some(drag);
+            cx.notify();
+        }
+    }
+
+    pub fn commit_slider_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+        let Some(snap) = self.snapshot.clone() else {
+            cx.notify();
+            return;
+        };
+
+        match drag.kind {
+            SliderKind::DpiX | SliderKind::DpiY => {
+                let stage_idx = (snap.dpi.active_stage as usize).min(DPI_MAX_STAGES - 1);
+                let cur = snap.dpi.stages[stage_idx];
+                let split_xy = self.independent_xy || cur.independent_xy();
+                let target = drag.preview_value as u16;
+                let (nx, ny) = if !split_xy {
+                    (target, target)
+                } else if drag.kind == SliderKind::DpiX {
+                    (target, cur.y)
+                } else {
+                    (cur.x, target)
+                };
+                if nx != cur.x || ny != cur.y {
+                    self.send_command(
+                        DeviceCommand::SetDpiStage {
+                            stage: stage_idx as u8,
+                            x: nx,
+                            y: ny,
+                        },
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            }
+            SliderKind::SensorAngle => {
+                let angle = drag.preview_value as i8;
+                if angle != snap.performance.sensor_angle {
+                    self.send_command(DeviceCommand::SetSensorAngle(angle), cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            SliderKind::LiftOffDistance => {
+                let step = drag.preview_value as u8;
+                if step != snap.performance.lod_step {
+                    self.send_command(DeviceCommand::SetLodStep(step), cx);
+                } else {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn drain_worker_events(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        while let Ok(evt) = self.worker.rx.try_recv() {
+            changed = true;
+            match evt {
+                DeviceEvent::Connected(snap) => {
+                    let active_idx = snap.dpi.active_stage as usize;
+                    self.independent_xy = snap
+                        .dpi
+                        .stages
+                        .get(active_idx)
+                        .is_some_and(|st| st.independent_xy());
+                    self.telemetry = snap.telemetry.or(self.telemetry);
+                    self.status_notice = Some(format!(
+                        "Connected via {} — loaded onboard Profile {}",
+                        snap.connection_mode.label(),
+                        snap.active_profile + 1
+                    ));
+                    self.status_error = None;
+                    self.disconnect_reason = None;
+                    self.snapshot = Some(snap);
+                }
+                DeviceEvent::Disconnected { reason } => {
+                    self.snapshot = None;
+                    self.disconnect_reason = reason;
+                    self.status_notice = Some("Disconnected — waiting for mouse…".to_string());
+                }
+                DeviceEvent::StateUpdated { snapshot, notice } => {
+                    self.telemetry = snapshot.telemetry.or(self.telemetry);
+                    self.snapshot = Some(snapshot);
+                    self.status_error = None;
+                    if let Some(msg) = notice {
+                        self.status_notice = Some(msg);
+                    }
+                }
+                DeviceEvent::Telemetry(t) => {
+                    self.telemetry = Some(t);
+                    if let Some(ref mut snap) = self.snapshot {
+                        snap.telemetry = Some(t);
+                        if (t.active_dpi_stage as usize) < snap.dpi.stages.len() {
+                            snap.dpi.active_stage = t.active_dpi_stage;
+                        }
+                        if let Some(rate) = t.polling_rate {
+                            snap.performance.polling_rate = rate;
+                        }
+                    }
+                }
+                DeviceEvent::Error(msg) => {
+                    self.status_error = Some(msg);
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> Div {
+        let connected = self.snapshot.is_some();
+        let conn_label = match self.snapshot.as_ref() {
+            Some(snap) => snap.connection_mode.label(),
+            None => "Disconnected",
+        };
+        let conn_dot = if connected {
+            Theme::success()
+        } else {
+            Theme::danger()
+        };
+
+        let mut profile_bar = div().flex().items_center().flex_wrap().gap_1();
+        if let Some(snap) = self.snapshot.as_ref() {
+            profile_bar = profile_bar.child(
+                div()
+                    .text_xs()
+                    .text_color(Theme::text_muted())
+                    .mr_1()
+                    .child("Profile:"),
+            );
+            for prof in &snap.profiles {
+                let slot = prof.index;
+                let is_active = snap.active_profile == slot;
+                let default_name = format!("Profile {}", slot + 1);
+                let label = if prof.name != default_name {
+                    let short: String = prof.name.chars().take(12).collect();
+                    format!("{}: {short}", slot + 1)
+                } else {
+                    format!("P{}", slot + 1)
+                };
+                profile_bar = profile_bar.child(
+                    div()
+                        .id(("profile-slot", slot as usize))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(if is_active {
+                            Theme::accent()
+                        } else {
+                            Theme::bg_elevated()
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            Theme::accent()
+                        } else {
+                            Theme::border()
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_active {
+                            rgb(0xFFFFFF)
+                        } else {
+                            Theme::text_secondary()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(Theme::accent()))
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.send_command(DeviceCommand::SwitchProfile(slot), cx);
+                        }))
+                        .child(label),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_5()
+            .py_3()
+            .bg(Theme::bg_sidebar())
+            .border_b_1()
+            .border_color(Theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(Theme::text_primary())
+                            .child("Rapoo VT3 Gen 2"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .bg(Theme::bg_elevated())
+                            .border_1()
+                            .border_color(Theme::border())
+                            .child(div().size(px(7.0)).rounded_full().bg(conn_dot))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Theme::text_secondary())
+                                    .child(conn_label),
+                            ),
+                    ),
+            )
+            .child(profile_bar)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(battery_badge(self.telemetry, connected))
+                    .child(
+                        pill_button(
+                            "header-refresh",
+                            if connected { "Sync" } else { "Reconnect" },
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            if connected {
+                                this.send_command(DeviceCommand::Refresh, cx);
+                            } else {
+                                this.send_command(DeviceCommand::Reconnect, cx);
+                            }
+                        })),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let mut nav = div().flex().flex_col().gap_1p5();
+        for (i, tab) in ActiveTab::ALL.iter().copied().enumerate() {
+            let active = self.active_tab == tab;
+            let badge: Option<String> = self.snapshot.as_ref().map(|snap| match tab {
+                ActiveTab::Dpi => {
+                    let st = snap.dpi.stages[(snap.dpi.active_stage as usize).min(6)];
+                    format!("{} DPI", st.x)
+                }
+                ActiveTab::Performance => format!("{} Hz", snap.performance.polling_rate.hz()),
+                ActiveTab::Buttons => "10 keys".to_string(),
+            });
+
+            nav = nav.child(
+                div()
+                    .id(("nav-tab", i))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_md()
+                    .bg(if active {
+                        Theme::accent_soft()
+                    } else {
+                        Theme::bg_sidebar()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        Theme::accent()
+                    } else {
+                        Theme::bg_sidebar()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Theme::bg_elevated()))
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.active_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                rgb(0xFFFFFF)
+                            } else {
+                                Theme::text_secondary()
+                            })
+                            .child(tab.label()),
+                    )
+                    .when_some(badge, |this, b| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(if active {
+                                    Theme::accent()
+                                } else {
+                                    Theme::text_muted()
+                                })
+                                .child(b),
+                        )
+                    }),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .w(px(210.0))
+            .flex_shrink_0()
+            .p_3()
+            .bg(Theme::bg_sidebar())
+            .border_r_1()
+            .border_color(Theme::border())
+            .child(nav)
+            .child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(Theme::bg_card())
+                    .border_1()
+                    .border_color(Theme::border())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::text_primary())
+                            .child("Direct Onboard Flash"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::text_muted())
+                            .child("All settings write directly to mouse EEPROM and persist without running in the background."),
+                    ),
+            )
+    }
+
+    fn render_disconnected_state(&self, cx: &mut Context<Self>) -> Div {
+        let mut box_view = card()
+            .max_w(px(560.0))
+            .p_6()
+            .gap_4()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(Theme::text_primary())
+                    .child("Waiting for Rapoo VT3 Gen 2"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(Theme::text_secondary())
+                    .child("Connect your VT3 Gen 2 via the 2.4 GHz wireless receiver (24AE:1412) or USB-C cable (24AE:4612). If the mouse is asleep, move or click it to wake the radio."),
+            );
+
+        if let Some(ref reason) = self.disconnect_reason {
+            box_view = box_view.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(Theme::danger_soft())
+                    .border_1()
+                    .border_color(Theme::danger())
+                    .text_xs()
+                    .text_color(Theme::danger())
+                    .child(reason.clone()),
+            );
+        }
+
+        box_view = box_view.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    pill_button("retry-connect", "Scan Now", true).on_click(cx.listener(
+                        |this, _ev, _win, cx| {
+                            this.send_command(DeviceCommand::Reconnect, cx);
+                        },
+                    )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::text_muted())
+                        .child("Linux: install 99-rapoo-vt3.rules if hidraw permission is denied."),
+                ),
+        );
+
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(box_view)
+    }
+
+    fn render_footer(&self) -> Div {
+        let (msg, color) = if let Some(ref err) = self.status_error {
+            (err.clone(), Theme::danger())
+        } else if let Some(ref notice) = self.status_notice {
+            (notice.clone(), Theme::text_secondary())
+        } else {
+            ("Ready".to_string(), Theme::text_muted())
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_5()
+            .py_2()
+            .bg(Theme::bg_sidebar())
+            .border_t_1()
+            .border_color(Theme::border())
+            .child(div().text_xs().text_color(color).child(msg))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(Theme::text_muted())
+                    .child("VT_nrf54L · 24AE:1412 / 4612"),
+            )
+    }
+}
+
+impl Drop for RapooApp {
+    fn drop(&mut self) {
+        let _ = self.worker.tx.send(DeviceCommand::Shutdown);
+    }
+}
+
+impl Render for RapooApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let main_content = match self.snapshot.clone() {
+            Some(snap) => {
+                let inner = match self.active_tab {
+                    ActiveTab::Dpi => render_dpi_view(self, &snap, cx),
+                    ActiveTab::Performance => render_perf_view(self, &snap, cx),
+                    ActiveTab::Buttons => render_buttons_view(self, &snap, cx),
+                };
+                div()
+                    .id("main-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .child(inner)
+                    .into_any_element()
+            }
+            None => self.render_disconnected_state(cx).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(Theme::bg_canvas())
+            .text_color(Theme::text_primary())
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
+                this.update_slider_drag(ev.position.x, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
+                    this.commit_slider_drag(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
+                    this.commit_slider_drag(cx);
+                }),
+            )
+            .child(self.render_header(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_sidebar(cx))
+                    .child(main_content),
+            )
+            .child(self.render_footer())
+    }
+}

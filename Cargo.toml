@@ -1,0 +1,30 @@
+[package]
+name = "rust-rapoo"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight cross-platform Rust + GPUI firmware configurator for the Rapoo VT3 Gen 2 mouse"
+license = "MIT"
+
+[dependencies]
+crossbeam-channel = "0.5"
+env_logger = "0.11"
+gpui = "=0.3.0"
+log = "0.4"
+thiserror = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+hidapi = { version = "2.6", default-features = false, features = ["linux-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+hidapi = "2.6"
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+hidapi = "2.6"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
