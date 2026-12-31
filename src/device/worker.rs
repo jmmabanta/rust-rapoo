@@ -6,10 +6,10 @@ use hidapi::HidApi;
 use log::{debug, error, info, warn};
 
 use crate::device::udev::{PermissionBlockedDevice, install_udev_rule};
-use crate::device::{DeviceError, RapooDevice};
+use crate::device::{DetectedDevice, DeviceError, RapooDevice};
 use crate::protocol::{
-    ButtonAction, CommProtocol, ConnectionMode, DeviceSnapshot, PhysicalButton, PollingRate,
-    RfStrategy, TelemetrySnapshot, clamp_dpi_for,
+    ButtonAction, CommProtocol, DeviceSnapshot, PhysicalButton, PollingRate, RfStrategy,
+    TelemetrySnapshot, clamp_dpi_for,
 };
 
 /// Commands sent from the GPUI thread to the dedicated HID worker thread.
@@ -17,6 +17,7 @@ use crate::protocol::{
 pub enum DeviceCommand {
     Reconnect,
     Refresh,
+    SelectDevice(String),
     InstallUdevRules(PermissionBlockedDevice),
     SwitchProfile(u8),
     SetActiveDpiStage(u8),
@@ -41,8 +42,15 @@ pub enum DeviceCommand {
 /// Events emitted by the HID worker thread back to the GPUI app.
 #[derive(Debug, Clone)]
 pub enum DeviceEvent {
-    Connected(DeviceSnapshot),
-    Disconnected { reason: Option<String> },
+    Connected {
+        snapshot: DeviceSnapshot,
+        devices: Vec<DetectedDevice>,
+    },
+    DevicesChanged(Vec<DetectedDevice>),
+    Disconnected {
+        reason: Option<String>,
+        devices: Vec<DetectedDevice>,
+    },
     PermissionRequired(PermissionBlockedDevice),
     UdevInstallResult(Result<String, String>),
     StateUpdated { snapshot: DeviceSnapshot, notice: Option<String> },
@@ -84,6 +92,8 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
 
     let mut device: Option<RapooDevice> = None;
     let mut snapshot: Option<DeviceSnapshot> = None;
+    let mut available_devices: Vec<DetectedDevice> = Vec::new();
+    let mut preferred_path: Option<String> = None;
     let mut last_telemetry: Option<TelemetrySnapshot> = None;
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     let mut last_hotplug_check = Instant::now();
@@ -93,30 +103,41 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
         // 1. Auto-connect when disconnected.
         if device.is_none() && last_scan.elapsed() >= Duration::from_millis(1500) {
             last_scan = Instant::now();
-            match RapooDevice::open(&mut api) {
-                Ok(dev) => match dev.read_full_snapshot(last_telemetry) {
-                    Ok(snap) => {
-                        info!("Connected and loaded Rapoo {} snapshot", snap.spec.model);
-                        snapshot = Some(snap.clone());
-                        device = Some(dev);
-                        let _ = evt_tx.send(DeviceEvent::Connected(snap));
+            match RapooDevice::open_preferred(&mut api, preferred_path.as_deref()) {
+                Ok((dev, devices)) => {
+                    available_devices = devices;
+                    match dev.read_full_snapshot(last_telemetry) {
+                        Ok(snap) => {
+                            info!("Connected and loaded Rapoo {} snapshot", snap.spec.model);
+                            preferred_path = Some(snap.path.clone());
+                            snapshot = Some(snap.clone());
+                            device = Some(dev);
+                            let _ = evt_tx.send(DeviceEvent::Connected {
+                                snapshot: snap,
+                                devices: available_devices.clone(),
+                            });
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Opened Rapoo {} but initial EEPROM read failed: {}",
+                                dev.spec().model,
+                                err
+                            );
+                            let _ = evt_tx.send(DeviceEvent::Disconnected {
+                                reason: Some(format!(
+                                    "Rapoo {} asleep or unreachable: {err}",
+                                    dev.spec().model
+                                )),
+                                devices: available_devices.clone(),
+                            });
+                        }
                     }
-                    Err(err) => {
-                        warn!(
-                            "Opened Rapoo {} but initial EEPROM read failed: {}",
-                            dev.spec().model,
-                            err
-                        );
-                        let _ = evt_tx.send(DeviceEvent::Disconnected {
-                            reason: Some(format!(
-                                "Rapoo {} asleep or unreachable: {err}",
-                                dev.spec().model
-                            )),
-                        });
-                    }
-                },
+                }
                 Err(DeviceError::NotFound) => {
-                    // Normal when unplugged.
+                    if !available_devices.is_empty() {
+                        available_devices.clear();
+                        let _ = evt_tx.send(DeviceEvent::DevicesChanged(Vec::new()));
+                    }
                 }
                 Err(DeviceError::PermissionBlocked(blocked)) => {
                     warn!(
@@ -130,30 +151,37 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                     warn!("Failed to open Rapoo mouse: {}", err);
                     let _ = evt_tx.send(DeviceEvent::Disconnected {
                         reason: Some(err.to_string()),
+                        devices: available_devices.clone(),
                     });
                 }
             }
         }
 
-        // 2. While connected, periodically check for wired <-> wireless switch or unplug.
+        // 2. While connected, periodically refresh connected mice and watch for unplug.
         if let Some(ref dev) = device
             && last_hotplug_check.elapsed() >= Duration::from_secs(2)
         {
             last_hotplug_check = Instant::now();
-            let switched_to_wired =
-                dev.mode() == ConnectionMode::Wireless && dev.is_wired_present(&mut api);
-            let current_gone = !RapooDevice::is_pid_present(&mut api, dev.pid());
-
-            if switched_to_wired || current_gone {
-                info!(
-                    "USB topology changed (switched_to_wired={}, gone={}), reconnecting...",
-                    switched_to_wired, current_gone
-                );
-                device = None;
-                snapshot = None;
-                last_scan = Instant::now() - Duration::from_secs(10);
-                let _ = evt_tx.send(DeviceEvent::Disconnected { reason: None });
-                continue;
+            if let Ok(fresh_devices) = RapooDevice::enumerate(&mut api) {
+                if fresh_devices != available_devices {
+                    available_devices = fresh_devices;
+                    let _ = evt_tx.send(DeviceEvent::DevicesChanged(available_devices.clone()));
+                }
+                let current_still_present =
+                    available_devices.iter().any(|d| d.path == dev.path());
+                if !current_still_present {
+                    info!("Active mouse disconnected ({}), reconnecting...", dev.path());
+                    device = None;
+                    snapshot = None;
+                    preferred_path = None;
+                    last_telemetry = None;
+                    last_scan = Instant::now() - Duration::from_secs(10);
+                    let _ = evt_tx.send(DeviceEvent::Disconnected {
+                        reason: None,
+                        devices: available_devices.clone(),
+                    });
+                    continue;
+                }
             }
         }
 
@@ -164,6 +192,19 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                 Ok(DeviceCommand::Reconnect) => {
                     device = None;
                     snapshot = None;
+                    last_telemetry = None;
+                    last_scan = Instant::now() - Duration::from_secs(10);
+                    break;
+                }
+                Ok(DeviceCommand::SelectDevice(target_path)) => {
+                    if device.as_ref().is_some_and(|d| d.path() == target_path) {
+                        continue;
+                    }
+                    info!("Switching active mouse to {}", target_path);
+                    preferred_path = Some(target_path);
+                    device = None;
+                    snapshot = None;
+                    last_telemetry = None;
                     last_scan = Instant::now() - Duration::from_secs(10);
                     break;
                 }
@@ -177,6 +218,7 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                             // Trigger immediate reconnect attempt now that udevadm reloaded permissions.
                             device = None;
                             snapshot = None;
+                            last_telemetry = None;
                             last_scan = Instant::now() - Duration::from_secs(10);
                         }
                         Err(err) => {
@@ -194,6 +236,7 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                                 snapshot = None;
                                 let _ = evt_tx.send(DeviceEvent::Disconnected {
                                     reason: Some(err.to_string()),
+                                    devices: available_devices.clone(),
                                 });
                                 break;
                             } else {
@@ -270,6 +313,7 @@ fn worker_loop(cmd_rx: Receiver<DeviceCommand>, evt_tx: Sender<DeviceEvent>) {
                     snapshot = None;
                     let _ = evt_tx.send(DeviceEvent::Disconnected {
                         reason: Some("Mouse disconnected".to_string()),
+                        devices: available_devices.clone(),
                     });
                 }
             }
@@ -415,7 +459,10 @@ fn handle_command(
                 snap.buttons.len()
             )
         }
-        DeviceCommand::Reconnect | DeviceCommand::InstallUdevRules(_) | DeviceCommand::Shutdown => {
+        DeviceCommand::Reconnect
+        | DeviceCommand::SelectDevice(_)
+        | DeviceCommand::InstallUdevRules(_)
+        | DeviceCommand::Shutdown => {
             unreachable!()
         }
     };

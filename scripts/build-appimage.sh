@@ -69,15 +69,19 @@ if [[ ! -f "$RUNTIME_FILE" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
+TMP_OUT="$WORK_DIR/${APP_NAME}-${ARCH}.AppImage"
 OUT_FILE="$OUT_DIR/${APP_NAME}-${ARCH}.AppImage"
 
 # Use --appimage-extract-and-run so packaging itself works without FUSE (containers & CI).
+# Write to a temp file then atomically replace OUT_FILE so rebuilding while the previous
+# AppImage is running never fails with ETXTBSY ("Text file busy").
 ARCH="$ARCH" "$APPIMAGETOOL" \
   --appimage-extract-and-run \
   --no-appstream \
   --runtime-file "$RUNTIME_FILE" \
   "$APPDIR" \
-  "$OUT_FILE"
-chmod +x "$OUT_FILE"
+  "$TMP_OUT"
+chmod +x "$TMP_OUT"
+mv -f "$TMP_OUT" "$OUT_FILE"
 
 echo "Built FUSE 3 AppImage: $OUT_FILE"

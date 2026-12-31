@@ -1,6 +1,7 @@
 pub mod udev;
 pub mod worker;
 
+use std::ffi::CString;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,55 @@ impl Eeprom06Layout {
     }
 }
 
+/// A connected Rapoo mouse interface discovered during USB/HID enumeration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedDevice {
+    pub path: String,
+    pub spec: &'static MouseModelSpec,
+    pub mode: ConnectionMode,
+    pub pid: u16,
+    pub is_known: bool,
+}
+
+impl DetectedDevice {
+    /// Produce concise, disambiguated display labels for a list of detected mice.
+    pub fn display_labels(devices: &[Self]) -> Vec<String> {
+        let mut counts: std::collections::HashMap<(&'static str, ConnectionMode), usize> =
+            std::collections::HashMap::new();
+        for d in devices {
+            *counts.entry((d.spec.model, d.mode)).or_insert(0) += 1;
+        }
+        let mut model_counts: std::collections::HashMap<&'static str, usize> =
+            std::collections::HashMap::new();
+        for d in devices {
+            *model_counts.entry(d.spec.model).or_insert(0) += 1;
+        }
+
+        let mut seen: std::collections::HashMap<(&'static str, ConnectionMode), usize> =
+            std::collections::HashMap::new();
+        devices
+            .iter()
+            .map(|d| {
+                let mode_short = match d.mode {
+                    ConnectionMode::Wired => "Wired",
+                    ConnectionMode::Wireless => "2.4G",
+                };
+                let same_model_and_mode = counts[&(d.spec.model, d.mode)];
+                let same_model = model_counts[&d.spec.model];
+                if same_model_and_mode > 1 {
+                    let n = seen.entry((d.spec.model, d.mode)).or_insert(0);
+                    *n += 1;
+                    format!("Rapoo {} ({} #{})", d.spec.model, mode_short, *n)
+                } else if same_model > 1 {
+                    format!("Rapoo {} ({})", d.spec.model, mode_short)
+                } else {
+                    format!("Rapoo {} · {}", d.spec.model, mode_short)
+                }
+            })
+            .collect()
+    }
+}
+
 /// Active connection to any supported Rapoo mouse across all 5 `hub.rapoo.com` protocol families.
 pub struct RapooDevice {
     device: HidDevice,
@@ -129,26 +179,26 @@ pub struct RapooDevice {
 }
 
 impl RapooDevice {
-    /// Discover and open any connected supported Rapoo mouse (wired preferred over wireless).
-    pub fn open(api: &mut HidApi) -> Result<Self, DeviceError> {
+    /// Enumerate all connected supported Rapoo mice (sorted: known first, wired first, then model & path).
+    pub fn enumerate(api: &mut HidApi) -> Result<Vec<DetectedDevice>, DeviceError> {
         api.refresh_devices()?;
 
-        // Gather all candidate interfaces for known catalog mice OR unrecognized future 24AE nRF54L mice.
-        struct Candidate<'a> {
-            info: &'a hidapi::DeviceInfo,
-            spec: &'static MouseModelSpec,
-            mode: ConnectionMode,
-            is_known: bool,
+        struct RawCandidate {
+            dev: DetectedDevice,
             usage_rank: u8,
         }
 
-        let mut candidates = Vec::new();
+        let mut by_path: std::collections::HashMap<String, RawCandidate> =
+            std::collections::HashMap::new();
+
         for info in api.device_list() {
             if info.vendor_id() != RAPOO_VID {
                 continue;
             }
             let pid = info.product_id();
-            if let Some((spec, mode)) = lookup_by_vid_pid(RAPOO_VID, pid) {
+            let path = info.path().to_string_lossy().into_owned();
+
+            let matched = if let Some((spec, mode)) = lookup_by_vid_pid(RAPOO_VID, pid) {
                 let usage_rank =
                     if info.usage_page() == spec.usage_page && info.usage() == spec.usage {
                         0
@@ -157,13 +207,7 @@ impl RapooDevice {
                     } else {
                         continue;
                     };
-                candidates.push(Candidate {
-                    info,
-                    spec,
-                    mode,
-                    is_known: true,
-                    usage_rank,
-                });
+                Some((spec, mode, true, usage_rank))
             } else if info.usage_page() == VENDOR_USAGE_PAGE && info.usage() == VENDOR_USAGE_CONFIG
             {
                 let mode = if pid >= 0x4000 {
@@ -171,35 +215,65 @@ impl RapooDevice {
                 } else {
                     ConnectionMode::Wireless
                 };
-                candidates.push(Candidate {
-                    info,
-                    spec: &GENERIC_NRF54L_SPEC,
-                    mode,
-                    is_known: false,
-                    usage_rank: 2,
-                });
+                Some((&GENERIC_NRF54L_SPEC, mode, false, 2))
+            } else {
+                None
+            };
+
+            if let Some((spec, mode, is_known, usage_rank)) = matched {
+                let replace = by_path
+                    .get(&path)
+                    .is_none_or(|existing| usage_rank < existing.usage_rank);
+                if replace {
+                    by_path.insert(
+                        path.clone(),
+                        RawCandidate {
+                            dev: DetectedDevice {
+                                path,
+                                spec,
+                                mode,
+                                pid,
+                                is_known,
+                            },
+                            usage_rank,
+                        },
+                    );
+                }
             }
         }
 
-        if candidates.is_empty() {
-            // Check Linux sysfs for a permission-blocked Rapoo hidraw device.
+        let mut devices: Vec<RawCandidate> = by_path.into_values().collect();
+        devices.sort_by(|a, b| {
+            let ka = (!a.dev.is_known, a.dev.mode != ConnectionMode::Wired, a.usage_rank);
+            let kb = (!b.dev.is_known, b.dev.mode != ConnectionMode::Wired, b.usage_rank);
+            ka.cmp(&kb)
+                .then_with(|| a.dev.spec.model.cmp(b.dev.spec.model))
+                .then_with(|| a.dev.path.cmp(&b.dev.path))
+        });
+
+        Ok(devices.into_iter().map(|c| c.dev).collect())
+    }
+
+    /// Discover and open a connected Rapoo mouse (preferring `preferred_path` if still attached).
+    pub fn open_preferred(
+        api: &mut HidApi,
+        preferred_path: Option<&str>,
+    ) -> Result<(Self, Vec<DetectedDevice>), DeviceError> {
+        let devices = Self::enumerate(api)?;
+        if devices.is_empty() {
             if let Some(blocked) = detect_permission_blocked_mouse() {
                 return Err(DeviceError::PermissionBlocked(Box::new(blocked)));
             }
             return Err(DeviceError::NotFound);
         }
 
-        candidates.sort_by_key(|c| {
-            let known_rank = if c.is_known { 0u8 } else { 1 };
-            let mode_rank = if c.mode == ConnectionMode::Wired { 0u8 } else { 1 };
-            (known_rank, mode_rank, c.usage_rank)
-        });
+        let selected = preferred_path
+            .and_then(|p| devices.iter().find(|d| d.path == p))
+            .unwrap_or(&devices[0])
+            .clone();
 
-        let selected = &candidates[0];
-        let pid = selected.info.product_id();
-        let path = selected.info.path().to_string_lossy().into_owned();
-
-        let device = selected.info.open_device(api).map_err(|err| {
+        let c_path = CString::new(selected.path.as_str()).map_err(|_| DeviceError::NotFound)?;
+        let device = api.open_path(&c_path).map_err(|err| {
             let msg = err.to_string().to_lowercase();
             if msg.contains("permission") || msg.contains("eacces") || msg.contains("access") {
                 let known_spec = if selected.is_known {
@@ -208,7 +282,7 @@ impl RapooDevice {
                     None
                 };
                 DeviceError::PermissionBlocked(Box::new(
-                    PermissionBlockedDevice::from_spec_or_pid(known_spec, pid),
+                    PermissionBlockedDevice::from_spec_or_pid(known_spec, selected.pid),
                 ))
             } else {
                 DeviceError::Hid(err)
@@ -216,24 +290,24 @@ impl RapooDevice {
         })?;
 
         info!(
-            "Opened Rapoo {} ({:?}, driver={:?}, PID=0x{:04X}, path={}, usage={:04X}:{:04X}, iface={})",
-            selected.spec.model,
-            selected.mode,
-            selected.spec.driver,
-            pid,
-            path,
-            selected.info.usage_page(),
-            selected.info.usage(),
-            selected.info.interface_number()
+            "Opened Rapoo {} ({:?}, driver={:?}, PID=0x{:04X}, path={})",
+            selected.spec.model, selected.mode, selected.spec.driver, selected.pid, selected.path
         );
 
-        Ok(Self {
+        let dev = Self {
             device,
             spec: selected.spec,
             mode: selected.mode,
-            pid,
-            path,
-        })
+            pid: selected.pid,
+            path: selected.path,
+        };
+        Ok((dev, devices))
+    }
+
+    /// Discover and open the first connected supported Rapoo mouse.
+    pub fn open(api: &mut HidApi) -> Result<Self, DeviceError> {
+        let (dev, _) = Self::open_preferred(api, None)?;
+        Ok(dev)
     }
 
     pub fn spec(&self) -> &'static MouseModelSpec {
@@ -250,27 +324,6 @@ impl RapooDevice {
 
     pub fn path(&self) -> &str {
         &self.path
-    }
-
-    /// Check whether a wired PID for the current mouse model is enumerated.
-    pub fn is_wired_present(&self, api: &mut HidApi) -> bool {
-        let Some(wired_pid) = self.spec.wired_pid else {
-            return false;
-        };
-        if api.refresh_devices().is_err() {
-            return false;
-        }
-        api.device_list()
-            .any(|info| info.vendor_id() == RAPOO_VID && info.product_id() == wired_pid)
-    }
-
-    /// Check whether our currently connected PID is still present in USB enumeration.
-    pub fn is_pid_present(api: &mut HidApi, pid: u16) -> bool {
-        if api.refresh_devices().is_err() {
-            return false;
-        }
-        api.device_list()
-            .any(|info| info.vendor_id() == RAPOO_VID && info.product_id() == pid)
     }
 
     fn eeprom06_layout(&self) -> Eeprom06Layout {
@@ -1219,6 +1272,7 @@ impl RapooDevice {
         };
 
         Ok(DeviceSnapshot {
+            path: self.path.clone(),
             spec: self.spec,
             pid: self.pid,
             connection_mode: self.mode,
@@ -1517,4 +1571,81 @@ pub fn run_cli_probe() -> Result<(), DeviceError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detected_device_labels_disambiguate_duplicates() {
+        let (vt3, _) = lookup_by_vid_pid(RAPOO_VID, 0x1412).unwrap();
+        let (mt760, _) = lookup_by_vid_pid(RAPOO_VID, 0x1870).unwrap();
+
+        // Two distinct models
+        let mixed = vec![
+            DetectedDevice {
+                path: "/dev/hidraw6".into(),
+                spec: vt3,
+                mode: ConnectionMode::Wireless,
+                pid: 0x1412,
+                is_known: true,
+            },
+            DetectedDevice {
+                path: "/dev/hidraw9".into(),
+                spec: mt760,
+                mode: ConnectionMode::Wired,
+                pid: 0x4500,
+                is_known: true,
+            },
+        ];
+        assert_eq!(
+            DetectedDevice::display_labels(&mixed),
+            vec!["Rapoo VT3 · 2.4G", "Rapoo MT760L · Wired"]
+        );
+
+        // Same model wired + wireless
+        let dual_mode = vec![
+            DetectedDevice {
+                path: "/dev/hidraw6".into(),
+                spec: vt3,
+                mode: ConnectionMode::Wired,
+                pid: 0x4612,
+                is_known: true,
+            },
+            DetectedDevice {
+                path: "/dev/hidraw8".into(),
+                spec: vt3,
+                mode: ConnectionMode::Wireless,
+                pid: 0x1412,
+                is_known: true,
+            },
+        ];
+        assert_eq!(
+            DetectedDevice::display_labels(&dual_mode),
+            vec!["Rapoo VT3 (Wired)", "Rapoo VT3 (2.4G)"]
+        );
+
+        // Two identical mice in the same mode
+        let twin = vec![
+            DetectedDevice {
+                path: "/dev/hidraw6".into(),
+                spec: vt3,
+                mode: ConnectionMode::Wireless,
+                pid: 0x1412,
+                is_known: true,
+            },
+            DetectedDevice {
+                path: "/dev/hidraw9".into(),
+                spec: vt3,
+                mode: ConnectionMode::Wireless,
+                pid: 0x1412,
+                is_known: true,
+            },
+        ];
+        assert_eq!(
+            DetectedDevice::display_labels(&twin),
+            vec!["Rapoo VT3 (2.4G #1)", "Rapoo VT3 (2.4G #2)"]
+        );
+    }
 }

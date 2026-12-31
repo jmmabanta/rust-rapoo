@@ -75,7 +75,7 @@ pub const fn addr_rf_strategy(slot: u8) -> u32 {
 }
 
 /// Active transport mode of the VT3 Gen 2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionMode {
     Wireless,
     Wired,
@@ -808,6 +808,7 @@ pub struct ProfileSlotInfo {
 /// Complete state of a connected Rapoo mouse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSnapshot {
+    pub path: String,
     pub spec: &'static MouseModelSpec,
     pub pid: u16,
     pub connection_mode: ConnectionMode,

@@ -6,6 +6,7 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
+use crate::device::DetectedDevice;
 use crate::device::udev::PermissionBlockedDevice;
 use crate::device::worker::{DeviceCommand, DeviceEvent, HidWorkerHandle, spawn_hid_worker};
 use crate::protocol::catalog::MOUSE_CATALOG;
@@ -41,6 +42,7 @@ impl ActiveTab {
 pub struct RapooApp {
     worker: HidWorkerHandle,
     pub snapshot: Option<DeviceSnapshot>,
+    pub available_devices: Vec<DetectedDevice>,
     pub telemetry: Option<TelemetrySnapshot>,
     pub permission_blocked: Option<PermissionBlockedDevice>,
     pub installing_udev: bool,
@@ -76,6 +78,7 @@ impl RapooApp {
         Self {
             worker,
             snapshot: None,
+            available_devices: Vec::new(),
             telemetry: None,
             permission_blocked: None,
             installing_udev: false,
@@ -213,34 +216,40 @@ impl RapooApp {
         while let Ok(evt) = self.worker.rx.try_recv() {
             changed = true;
             match evt {
-                DeviceEvent::Connected(snap) => {
-                    let active_idx = snap.dpi.active_stage as usize;
-                    self.independent_xy = snap.spec.independent_xy
-                        && snap
+                DeviceEvent::Connected { snapshot, devices } => {
+                    let active_idx = snapshot.dpi.active_stage as usize;
+                    self.independent_xy = snapshot.spec.independent_xy
+                        && snapshot
                             .dpi
                             .stages
                             .get(active_idx)
                             .is_some_and(|st| st.independent_xy());
-                    if !snap.buttons.iter().any(|(b, _)| *b == self.selected_button)
-                        && let Some(&(first_btn, _)) = snap.buttons.first()
+                    if !snapshot.buttons.iter().any(|(b, _)| *b == self.selected_button)
+                        && let Some(&(first_btn, _)) = snapshot.buttons.first()
                     {
                         self.selected_button = first_btn;
                     }
-                    self.telemetry = snap.telemetry.or(self.telemetry);
+                    self.available_devices = devices;
+                    self.telemetry = snapshot.telemetry;
                     self.permission_blocked = None;
                     self.installing_udev = false;
                     self.status_notice = Some(format!(
                         "Connected to Rapoo {} ({}) — Profile {}",
-                        snap.spec.model,
-                        snap.connection_mode.label(),
-                        snap.active_profile + 1
+                        snapshot.spec.model,
+                        snapshot.connection_mode.label(),
+                        snapshot.active_profile + 1
                     ));
                     self.status_error = None;
                     self.disconnect_reason = None;
-                    self.snapshot = Some(snap);
+                    self.snapshot = Some(snapshot);
                 }
-                DeviceEvent::Disconnected { reason } => {
+                DeviceEvent::DevicesChanged(devices) => {
+                    self.available_devices = devices;
+                }
+                DeviceEvent::Disconnected { reason, devices } => {
+                    self.available_devices = devices;
                     self.snapshot = None;
+                    self.telemetry = None;
                     self.disconnect_reason = reason;
                     if self.permission_blocked.is_none() {
                         self.status_notice =
@@ -437,6 +446,90 @@ impl RapooApp {
                         })),
                     ),
             )
+    }
+
+    /// Compact switcher bar shown *only* when 2 or more Rapoo mice are connected.
+    fn render_device_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.available_devices.len() <= 1 {
+            return None;
+        }
+
+        let active_path = self.snapshot.as_ref().map(|s| s.path.as_str());
+        let labels = DetectedDevice::display_labels(&self.available_devices);
+
+        let mut pills = div().flex().items_center().flex_wrap().gap_2();
+        for (idx, (dev, label)) in self
+            .available_devices
+            .iter()
+            .zip(labels)
+            .enumerate()
+        {
+            let is_active = active_path == Some(dev.path.as_str());
+            let target_path = dev.path.clone();
+            pills = pills.child(
+                div()
+                    .id(("device-picker-item", idx))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if is_active {
+                        Theme::accent_soft()
+                    } else {
+                        Theme::bg_elevated()
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        Theme::accent()
+                    } else {
+                        Theme::border()
+                    })
+                    .text_xs()
+                    .font_weight(if is_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_active {
+                        rgb(0xFFFFFF)
+                    } else {
+                        Theme::text_secondary()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(Theme::accent()))
+                    .on_click(cx.listener(move |this, _ev, _win, cx| {
+                        this.send_command(DeviceCommand::SelectDevice(target_path.clone()), cx);
+                    }))
+                    .child(div().size(px(6.0)).rounded_full().bg(if is_active {
+                        Theme::accent()
+                    } else {
+                        Theme::text_muted()
+                    }))
+                    .child(label),
+            );
+        }
+
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_5()
+                .py_2()
+                .bg(Theme::bg_card())
+                .border_b_1()
+                .border_color(Theme::border())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Theme::text_muted())
+                        .child(format!("Devices ({}):", self.available_devices.len())),
+                )
+                .child(pills),
+        )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
@@ -830,6 +923,9 @@ impl Render for RapooApp {
                 }),
             )
             .child(self.render_header(cx))
+            .when_some(self.render_device_picker(cx), |this, picker| {
+                this.child(picker)
+            })
             .child(
                 div()
                     .flex()
