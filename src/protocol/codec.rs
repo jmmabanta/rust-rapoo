@@ -416,6 +416,9 @@ pub fn decode_telemetry_report(report: &[u8]) -> Option<TelemetrySnapshot> {
     })
 }
 
+/// Maximum byte length of an onboard profile name stored in mouse EEPROM.
+pub const PROFILE_NAME_MAX_BYTES: usize = 16;
+
 /// Decode a 16-byte onboard profile name (0x00 / 0xFF terminated UTF-8).
 pub fn decode_profile_name(raw: &[u8], slot_index: u8) -> String {
     if raw.is_empty() || raw[0] == 0x00 || raw[0] == 0xFF {
@@ -431,6 +434,26 @@ pub fn decode_profile_name(raw: &[u8], slot_index: u8) -> String {
     } else {
         decoded
     }
+}
+
+/// Encode an onboard profile name into a 16-byte zero-padded UTF-8 buffer.
+///
+/// Trims surrounding whitespace and truncates cleanly on UTF-8 character boundaries so it never
+/// splits a multi-byte character. An empty string produces 16 zero bytes, which resets the slot
+/// back to its default `"Profile N"` label.
+pub fn encode_profile_name(name: &str) -> [u8; PROFILE_NAME_MAX_BYTES] {
+    let trimmed = name.trim();
+    let mut out = [0u8; PROFILE_NAME_MAX_BYTES];
+    let mut len = 0usize;
+    for ch in trimmed.chars() {
+        let ch_len = ch.len_utf8();
+        if len + ch_len > PROFILE_NAME_MAX_BYTES {
+            break;
+        }
+        ch.encode_utf8(&mut out[len..len + ch_len]);
+        len += ch_len;
+    }
+    out
 }
 
 /// Encode Angle Snapping & Ripple Control into `MOUSE_LINEAR_RIPPLE` (inverted polarity: `0` = ON, `1` = OFF).
@@ -686,5 +709,27 @@ mod tests {
         assert_eq!(vap[3], 173);
         let expected_sum = 173u16 + 6u16;
         assert_eq!(u16::from_le_bytes([vap[1], vap[2]]), expected_sum);
+    }
+
+    #[test]
+    fn profile_name_encode_decode_roundtrip() {
+        let encoded = encode_profile_name("  FPS Competitive  ");
+        assert_eq!(encoded.len(), PROFILE_NAME_MAX_BYTES);
+        assert_eq!(decode_profile_name(&encoded, 0), "FPS Competitive");
+        assert_eq!(encoded[15], 0);
+
+        // Truncates cleanly past 16 bytes without splitting UTF-8 code points
+        let over = encode_profile_name("0123456789ABCDEFGH");
+        assert_eq!(decode_profile_name(&over, 1), "0123456789ABCDEF");
+
+        // Multi-byte UTF-8: 6 × 3-byte chars = 18 bytes -> keeps 5 chars (15 bytes) + NUL
+        let cjk = encode_profile_name("游戏配置一二");
+        assert_eq!(decode_profile_name(&cjk, 2), "游戏配置一");
+        assert_eq!(cjk[15], 0);
+
+        // Blank string resets to default Profile N
+        let cleared = encode_profile_name("   ");
+        assert_eq!(cleared, [0u8; PROFILE_NAME_MAX_BYTES]);
+        assert_eq!(decode_profile_name(&cleared, 3), "Profile 4");
     }
 }

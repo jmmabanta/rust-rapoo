@@ -20,6 +20,7 @@ pub enum DeviceCommand {
     SelectDevice(String),
     InstallUdevRules(PermissionBlockedDevice),
     SwitchProfile(u8),
+    RenameProfile { slot: u8, name: String },
     SetActiveDpiStage(u8),
     SetDpiStage { stage: u8, x: u16, y: u16 },
     SetEnabledDpiCount(u8),
@@ -340,6 +341,18 @@ fn handle_command(
             dev.set_active_profile(new_slot)?;
             *snap = dev.read_full_snapshot(snap.telemetry)?;
             format!("Switched to onboard Profile {}", snap.active_profile + 1)
+        }
+        DeviceCommand::RenameProfile { slot: target, name } => {
+            let saved = dev.write_profile_name(target, &name)?;
+            if let Some(p) = snap.profiles.iter_mut().find(|p| p.index == target) {
+                p.name = saved.clone();
+            }
+            let default_name = format!("Profile {}", target + 1);
+            if saved == default_name {
+                format!("Reset Profile {} to default name", target + 1)
+            } else {
+                format!("Renamed Profile {} to \"{saved}\" (saved onboard)", target + 1)
+            }
         }
         DeviceCommand::SetActiveDpiStage(stage) => {
             dev.write_active_dpi_stage(slot, stage)?;

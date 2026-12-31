@@ -11,6 +11,7 @@ use crate::device::DetectedDevice;
 use crate::device::udev::PermissionBlockedDevice;
 use crate::device::worker::{DeviceCommand, DeviceEvent, HidWorkerHandle, spawn_hid_worker};
 use crate::protocol::catalog::MOUSE_CATALOG;
+use crate::protocol::codec::PROFILE_NAME_MAX_BYTES;
 use crate::protocol::{DPI_MAX_STAGES, DeviceSnapshot, PhysicalButton, TelemetrySnapshot};
 use crate::ui::buttons_view::{ActionCategory, render_buttons_view};
 use crate::ui::dpi_view::render_dpi_view;
@@ -55,6 +56,11 @@ pub struct RapooApp {
     pub slider_bounds: SliderBoundsMap,
     pub active_drag: Option<ActiveSliderDrag>,
     focus_handle: FocusHandle,
+    rename_focus_handle: FocusHandle,
+    editing_profile: Option<u8>,
+    rename_draft: String,
+    rename_cursor: usize,
+    rename_select_all: bool,
     manual_cmd_layout: Rc<RefCell<Option<TextLayout>>>,
     manual_cmd_selection: Option<(usize, usize)>,
     manual_cmd_selecting: bool,
@@ -96,6 +102,11 @@ impl RapooApp {
             slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             active_drag: None,
             focus_handle: cx.focus_handle(),
+            rename_focus_handle: cx.focus_handle(),
+            editing_profile: None,
+            rename_draft: String::new(),
+            rename_cursor: 0,
+            rename_select_all: false,
             manual_cmd_layout: Rc::new(RefCell::new(None)),
             manual_cmd_selection: None,
             manual_cmd_selecting: false,
@@ -118,6 +129,210 @@ impl RapooApp {
             self.status_error = Some(format!("HID worker channel closed: {err}"));
         }
         cx.notify();
+    }
+
+    fn begin_profile_rename(&mut self, slot: u8, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return;
+        };
+        let default_name = format!("Profile {}", slot + 1);
+        let current = snap
+            .profiles
+            .iter()
+            .find(|p| p.index == slot)
+            .map(|p| p.name.as_str())
+            .unwrap_or(&default_name);
+        // Pre-fill custom name (or empty if still at default) and select all for instant typing.
+        self.rename_draft = if current == default_name {
+            String::new()
+        } else {
+            current.to_string()
+        };
+        self.rename_cursor = self.rename_draft.len();
+        self.rename_select_all = !self.rename_draft.is_empty();
+        self.editing_profile = Some(slot);
+        window.focus(&self.rename_focus_handle, cx);
+        cx.notify();
+    }
+
+    fn cancel_profile_rename(&mut self, cx: &mut Context<Self>) {
+        if self.editing_profile.is_some() {
+            self.editing_profile = None;
+            self.rename_draft.clear();
+            self.rename_cursor = 0;
+            self.rename_select_all = false;
+            cx.notify();
+        }
+    }
+
+    fn commit_profile_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(slot) = self.editing_profile.take() else {
+            return;
+        };
+        let name = self.rename_draft.trim().to_string();
+        self.rename_draft.clear();
+        self.rename_cursor = 0;
+        self.rename_select_all = false;
+        self.send_command(DeviceCommand::RenameProfile { slot, name }, cx);
+    }
+
+    fn reset_profile_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(slot) = self.editing_profile.take() else {
+            return;
+        };
+        self.rename_draft.clear();
+        self.rename_cursor = 0;
+        self.rename_select_all = false;
+        self.send_command(
+            DeviceCommand::RenameProfile {
+                slot,
+                name: String::new(),
+            },
+            cx,
+        );
+    }
+
+    fn insert_into_rename_draft(&mut self, text: &str) {
+        if self.rename_select_all {
+            self.rename_draft.clear();
+            self.rename_cursor = 0;
+            self.rename_select_all = false;
+        }
+        let cursor = self.rename_cursor.min(self.rename_draft.len());
+        let mut insert_at = cursor;
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let ch_len = ch.len_utf8();
+            if self.rename_draft.len() + ch_len > PROFILE_NAME_MAX_BYTES {
+                break;
+            }
+            self.rename_draft.insert(insert_at, ch);
+            insert_at += ch_len;
+        }
+        self.rename_cursor = insert_at;
+    }
+
+    fn handle_rename_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.editing_profile.is_none() {
+            return;
+        }
+        let mods = &ev.keystroke.modifiers;
+        let primary = mods.control || mods.platform;
+
+        if primary {
+            match ev.keystroke.key.as_str() {
+                "a" | "A" => {
+                    self.rename_select_all = !self.rename_draft.is_empty();
+                    self.rename_cursor = self.rename_draft.len();
+                    cx.notify();
+                    return;
+                }
+                "c" | "C" => {
+                    if !self.rename_draft.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(self.rename_draft.clone()));
+                    }
+                    return;
+                }
+                "v" | "V" => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(pasted) = item.text()
+                    {
+                        self.insert_into_rename_draft(&pasted);
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        match ev.keystroke.key.as_str() {
+            "enter" => {
+                self.commit_profile_rename(cx);
+            }
+            "escape" => {
+                self.cancel_profile_rename(cx);
+            }
+            "backspace" => {
+                if self.rename_select_all {
+                    self.rename_draft.clear();
+                    self.rename_cursor = 0;
+                    self.rename_select_all = false;
+                } else if self.rename_cursor > 0 {
+                    let prev = self.rename_draft[..self.rename_cursor]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    self.rename_draft.drain(prev..self.rename_cursor);
+                    self.rename_cursor = prev;
+                }
+                cx.notify();
+            }
+            "delete" => {
+                if self.rename_select_all {
+                    self.rename_draft.clear();
+                    self.rename_cursor = 0;
+                    self.rename_select_all = false;
+                } else if self.rename_cursor < self.rename_draft.len() {
+                    let next = self.rename_draft[self.rename_cursor..]
+                        .chars()
+                        .next()
+                        .map(|c| self.rename_cursor + c.len_utf8())
+                        .unwrap_or(self.rename_draft.len());
+                    self.rename_draft.drain(self.rename_cursor..next);
+                }
+                cx.notify();
+            }
+            "left" => {
+                if self.rename_select_all {
+                    self.rename_cursor = 0;
+                    self.rename_select_all = false;
+                } else if self.rename_cursor > 0 {
+                    self.rename_cursor = self.rename_draft[..self.rename_cursor]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                }
+                cx.notify();
+            }
+            "right" => {
+                if self.rename_select_all {
+                    self.rename_cursor = self.rename_draft.len();
+                    self.rename_select_all = false;
+                } else if self.rename_cursor < self.rename_draft.len() {
+                    self.rename_cursor = self.rename_draft[self.rename_cursor..]
+                        .chars()
+                        .next()
+                        .map(|c| self.rename_cursor + c.len_utf8())
+                        .unwrap_or(self.rename_draft.len());
+                }
+                cx.notify();
+            }
+            "home" => {
+                self.rename_cursor = 0;
+                self.rename_select_all = false;
+                cx.notify();
+            }
+            "end" => {
+                self.rename_cursor = self.rename_draft.len();
+                self.rename_select_all = false;
+                cx.notify();
+            }
+            _ => {
+                if let Some(ref text) = ev.keystroke.key_char {
+                    let before = self.rename_draft.len();
+                    let was_sel = self.rename_select_all;
+                    self.insert_into_rename_draft(text);
+                    if self.rename_draft.len() != before || was_sel {
+                        cx.notify();
+                    }
+                }
+            }
+        }
     }
 
     pub fn slider_preview_or(&self, kind: SliderKind, fallback: i32) -> i32 {
@@ -398,6 +613,8 @@ impl RapooApp {
                     self.available_devices = devices;
                     self.snapshot = None;
                     self.telemetry = None;
+                    self.editing_profile = None;
+                    self.rename_draft.clear();
                     self.disconnect_reason = reason;
                     if self.permission_blocked.is_none() {
                         self.status_notice =
@@ -496,7 +713,7 @@ impl RapooApp {
                 let is_active = snap.active_profile == slot;
                 let default_name = format!("Profile {}", slot + 1);
                 let label = if prof.name != default_name {
-                    let short: String = prof.name.chars().take(12).collect();
+                    let short: String = prof.name.chars().take(16).collect();
                     format!("{}: {short}", slot + 1)
                 } else {
                     format!("P{}", slot + 1)
@@ -528,11 +745,51 @@ impl RapooApp {
                         .cursor_pointer()
                         .hover(|s| s.border_color(Theme::accent()))
                         .on_click(cx.listener(move |this, _ev, _win, cx| {
+                            this.cancel_profile_rename(cx);
                             this.send_command(DeviceCommand::SwitchProfile(slot), cx);
                         }))
                         .child(label),
                 );
             }
+
+            let active_slot = snap.active_profile;
+            let is_editing = self.editing_profile == Some(active_slot);
+            profile_bar = profile_bar.child(
+                div()
+                    .id("profile-rename-toggle")
+                    .ml_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(if is_editing {
+                        Theme::accent_soft()
+                    } else {
+                        Theme::bg_elevated()
+                    })
+                    .border_1()
+                    .border_color(if is_editing {
+                        Theme::accent()
+                    } else {
+                        Theme::border()
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_editing {
+                        rgb(0xFFFFFF)
+                    } else {
+                        Theme::text_secondary()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(Theme::accent()))
+                    .on_click(cx.listener(move |this, _ev, win, cx| {
+                        if this.editing_profile == Some(active_slot) {
+                            this.cancel_profile_rename(cx);
+                        } else {
+                            this.begin_profile_rename(active_slot, win, cx);
+                        }
+                    }))
+                    .child("Rename"),
+            );
         }
 
         div()
@@ -683,6 +940,146 @@ impl RapooApp {
                         .child(format!("Devices ({}):", self.available_devices.len())),
                 )
                 .child(pills),
+        )
+    }
+
+    /// Inline rename bar shown below the header while renaming an onboard profile slot.
+    fn render_profile_rename_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let slot = self.editing_profile?;
+        self.snapshot.as_ref()?;
+
+        let bytes_used = self.rename_draft.len();
+        let cursor = self.rename_cursor.min(bytes_used);
+
+        let input_content = if self.rename_draft.is_empty() {
+            div()
+                .flex()
+                .items_center()
+                .child(div().w(px(1.5)).h(px(14.0)).bg(Theme::accent()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::text_muted())
+                        .child(format!("Profile {} (type a name or leave blank to reset)", slot + 1)),
+                )
+        } else if self.rename_select_all {
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .px_0p5()
+                        .rounded_sm()
+                        .bg(Theme::accent())
+                        .text_xs()
+                        .text_color(rgb(0xFFFFFF))
+                        .child(self.rename_draft.clone()),
+                )
+        } else {
+            let before = self.rename_draft[..cursor].to_string();
+            let after = self.rename_draft[cursor..].to_string();
+            div()
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(Theme::text_primary())
+                .when(!before.is_empty(), |this| this.child(before))
+                .child(div().w(px(1.5)).h(px(14.0)).bg(Theme::accent()))
+                .when(!after.is_empty(), |this| this.child(after))
+        };
+
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_5()
+                .py_2()
+                .bg(Theme::bg_card())
+                .border_b_1()
+                .border_color(Theme::accent())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Theme::text_primary())
+                                .child(format!("Rename Profile {}:", slot + 1)),
+                        )
+                        .child(
+                            div()
+                                .id("profile-rename-input")
+                                .track_focus(&self.rename_focus_handle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .w(px(300.0))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(Theme::bg_canvas())
+                                .border_1()
+                                .border_color(Theme::accent())
+                                .cursor(CursorStyle::IBeam)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev: &MouseDownEvent, win, cx| {
+                                        win.focus(&this.rename_focus_handle, cx);
+                                        this.rename_select_all = false;
+                                        this.rename_cursor = this.rename_draft.len();
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _win, cx| {
+                                    this.handle_rename_key_down(ev, cx);
+                                }))
+                                .child(input_content)
+                                .child(
+                                    div()
+                                        .ml_2()
+                                        .text_xs()
+                                        .text_color(if bytes_used >= PROFILE_NAME_MAX_BYTES {
+                                            Theme::warning()
+                                        } else {
+                                            Theme::text_muted()
+                                        })
+                                        .child(format!("{bytes_used}/{PROFILE_NAME_MAX_BYTES} B")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            pill_button("profile-rename-save", "Save", true).on_click(
+                                cx.listener(|this, _ev, _win, cx| {
+                                    this.commit_profile_rename(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            pill_button("profile-rename-reset", "Reset Default", false).on_click(
+                                cx.listener(|this, _ev, _win, cx| {
+                                    this.reset_profile_rename(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            pill_button("profile-rename-cancel", "Cancel", false).on_click(
+                                cx.listener(|this, _ev, _win, cx| {
+                                    this.cancel_profile_rename(cx);
+                                }),
+                            ),
+                        ),
+                ),
         )
     }
 
@@ -1138,6 +1535,9 @@ impl Render for RapooApp {
             .child(self.render_header(cx))
             .when_some(self.render_device_picker(cx), |this, picker| {
                 this.child(picker)
+            })
+            .when_some(self.render_profile_rename_bar(cx), |this, bar| {
+                this.child(bar)
             })
             .child(
                 div()

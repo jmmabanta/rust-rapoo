@@ -19,7 +19,7 @@ use crate::protocol::codec::{
     build_write_eeprom_report, decode_button_action, decode_dpi_stages_for, decode_linear_ripple,
     decode_profile_name, decode_telemetry_report, decode_telink_8273_telemetry,
     decode_telink_8373_telemetry, encode_button_action, encode_linear_ripple,
-    parse_feature_ack_payload, vision_ap_checksum,
+    encode_profile_name, parse_feature_ack_payload, vision_ap_checksum,
 };
 use crate::protocol::{
     ADDR_CONFIG_CURRENT, ADDR_RF_PROTOCOL, BatteryStatus, ButtonAction, CommProtocol,
@@ -649,6 +649,30 @@ impl RapooDevice {
             }
         }
         Ok(profiles)
+    }
+
+    /// Write a custom name (up to 16 UTF-8 bytes) to an onboard profile slot's EEPROM.
+    /// Passing an empty string clears the slot back to its default `"Profile N"` label.
+    pub fn write_profile_name(&self, slot: u8, name: &str) -> Result<String, DeviceError> {
+        let clamped = slot.min(self.spec.profile_slots.saturating_sub(1));
+        let encoded = encode_profile_name(name);
+        match self.spec.driver {
+            DriverKind::Nrf54L | DriverKind::Ch584 => {
+                let layout = self.eeprom06_layout();
+                self.write_eeprom_06(layout.base(clamped) + layout.config_name_off, &encoded)?;
+            }
+            DriverKind::Telink8273 => {
+                return Err(DeviceError::Unsupported("onboard profile renaming"));
+            }
+            DriverKind::Telink8373 => {
+                let base = 16 + (clamped.min(1) as u32) * 72;
+                self.write_telink_ba(base + 56, &encoded)?;
+            }
+            DriverKind::Telink3228C => {
+                self.vision_ap_request(188, 16, (clamped.min(7) as u16) * 16, Some(&encoded))?;
+            }
+        }
+        Ok(decode_profile_name(&encoded, clamped))
     }
 
     // -------------------------------------------------------------------------
