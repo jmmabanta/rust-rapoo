@@ -1,64 +1,54 @@
-# rust-rapoo — Rapoo Mouse Firmware Configurator
+# rust-rapoo — Rapoo Mouse Configurator
 
-A lightweight, native **Rust + GPUI** desktop application for directly configuring **Rapoo mice supported by [hub.rapoo.com](https://hub.rapoo.com)** (**93 models** across wired and 2.4 GHz wireless modes) on **Linux** and **Windows**.
+A lightweight, native desktop app for configuring **Rapoo mice** on **Linux** and **Windows** — no browser required and no background process needed. Every change writes directly to your mouse's onboard memory so your settings persist across reboots and computers.
 
-## Supported Mice & Protocol Families
+## Download
 
-Supports all **93 Rapoo mouse models** from `hub.rapoo.com` (plus a safe generic fallback for unreleased nRF54L mice):
+Grab the latest build from the **[GitHub Releases](https://github.com/jmmabanta/rust-rapoo/releases/latest)** page:
 
-- **`VT_nrf54L` / `LM20RT` (82 models)**: VT0, VT1, VT2, VT3, VT4, VT6, VT7, VT8, VT9 (Gen 2, V2, Pro, Max, Air Max, Master, Gen-3, RT) & ESM6xx series
-- **`VT_CH584` (2 models)**: VT1 SE, VT7 SE
-- **`Telink8273` (7 models)**: MT550L, MT560, MT750 PLUS, MT760-Infinity, MT760M, MT760L, MT770L
-- **`Telink8373` (1 model)**: M510 Silent
-- **`Telink3228C` (1 model)**: VT2 ULTRA V2
+- **Linux (x86_64 AppImage)**: [rust-rapoo-x86_64.AppImage](https://github.com/jmmabanta/rust-rapoo/releases/latest/download/rust-rapoo-x86_64.AppImage)
+- **Windows (x86_64 Portable EXE)**: [rust-rapoo-windows-x86_64.exe](https://github.com/jmmabanta/rust-rapoo/releases/latest/download/rust-rapoo-windows-x86_64.exe)
+- **Checksums**: [SHA256SUMS.txt](https://github.com/jmmabanta/rust-rapoo/releases/latest/download/SHA256SUMS.txt)
 
-> **Note:** Live hardware verification was performed on a **Rapoo VT3 Gen 2** (`24AE:1412`). All other models use the exact protocol definitions, registers, and capability limits extracted from `hub.rapoo.com`.
+### Getting Started on Linux
+
+1. Download `rust-rapoo-x86_64.AppImage`.
+2. Mark it as executable (right-click → **Properties** → **Permissions** → *Allow executing*, or run `chmod +x rust-rapoo-x86_64.AppImage`) and launch it.
+3. On first launch, if Linux blocks access to your mouse, the app will automatically detect your exact mouse model and offer a one-click **Install udev Rule** button (scoped strictly to your mouse) so it can connect right away.
+
+### Getting Started on Windows
+
+1. Download `rust-rapoo-windows-x86_64.exe`.
+2. Double-click to run — it is a standalone portable executable with no installer and no extra drivers required.
 
 ## Features
 
-- **Live Battery & Connection Status**: Real-time battery percentage, charging/discharging/full state, wired/wireless mode detection, and hot-plug / cable-switch auto-reconnection.
-- **Automatic Per-Mouse Linux `udev` Setup**: If Linux denies `/dev/hidraw*` access to your connected Rapoo mouse, the app detects your exact model and prompts you to install a minimal `udev` rule scoped **only** to your mouse's VID:PID(s) via `pkexec` (with a copyable terminal fallback).
-- **Onboard Profile Switching**: Dynamically displays your mouse's onboard profile slots (1–8 slots with onboard profile names).
-- **DPI Stages**: Draggable DPI slider(s) + quick presets matching your sensor's exact range (up to 60,000 DPI) and independent X/Y DPI where supported.
-- **Performance & Sensor Tuning** (shown according to model capabilities):
-  - Native polling rates (`125–8000 Hz`, `125–1000 Hz`, or `125–500 Hz`)
-  - **Wireless RF Strategy** (`Adaptive` vs. `Maximum RF`) & **Communication Protocol Settings** (`Turbo Protocol` vs. `Initial Protocol`)
-  - **Sensor Rotation** (`-30°` to `+30°` draggable bipolar slider)
-  - **Lift-Off Distance** (`0.7–1.7 mm` or `1.0–2.0 mm` discrete draggable slider)
-  - Motion Sync, Angle Snapping (Linear Correction), Ripple Control
-  - Key press & release debounce (`0–32 ms`) and wireless auto-sleep presets (`2–120 min` or Off)
-- **Button Mapping**: Dynamically adapts to each model's 8–11 programmable buttons (including horizontal thumb wheels on MT-series mice), supporting Mouse actions, DPI/Device functions, Media keys, Keyboard keys/shortcuts, Disable, and Restore Defaults (with Left-Click safety lock).
+- **Direct Onboard Storage**: All settings are saved directly to your mouse's firmware. Close the app when you're done — nothing needs to stay running in the background.
+- **Live Battery & Connection Status**: Real-time battery percentage, charging status, wired/2.4 GHz wireless mode detection, and automatic reconnection when plugging or unplugging.
+- **Multi-Mouse Support**: If you have more than one Rapoo mouse connected, a device switcher appears automatically so you can pick which mouse to configure.
+- **Onboard Profiles & Renaming**: Switch between your mouse's onboard profile slots (1–8 slots depending on model) and rename presets directly in mouse memory.
+- **DPI Stages**: Draggable DPI sliders and quick presets matching your mouse's sensor range (up to 60,000 DPI), with independent X/Y DPI where supported.
+- **Performance & Sensor Tuning** *(shown based on what your mouse supports)*:
+  - Native polling rates (up to `8000 Hz`)
+  - **Wireless RF Strategy** (`Adaptive` / `Maximum RF`) & **Communication Protocol** (`Turbo` / `Initial`)
+  - **Sensor Rotation** (`-30°` to `+30°` slider)
+  - **Lift-Off Distance** (`0.7–1.7 mm` or `1.0–2.0 mm` discrete slider)
+  - Motion Sync, Angle Snapping, and Ripple Control
+  - Key press & release debounce (`0–32 ms`) and wireless auto-sleep timer (`2–120 min` or Off)
+- **Button Mapping**: Remap mouse buttons (including horizontal thumb wheels on MT-series mice) to mouse actions, DPI/profile controls, media keys, keyboard keys/shortcuts, or disable them, with a one-click reset to factory defaults.
 
-## Releases (Linux AppImage & Windows Portable EXE)
+## Supported Mice
 
-Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [.github/workflows/release.yml](.github/workflows/release.yml), which builds and publishes:
-- **Linux**: `rust-rapoo-x86_64.AppImage`
-- **Windows**: `rust-rapoo-windows-x86_64.exe` (single-file portable executable, no installer)
-- **Checksums**: `SHA256SUMS.txt`
+Supports **93 Rapoo mouse models** from [hub.rapoo.com](https://hub.rapoo.com) across both wired and 2.4 GHz wireless connections:
 
-## Building
+- **VT Series (Gen 2, V2, Pro, Max, Air Max, Master, Gen-3, SE, RT, ULTRA V2)**: VT0, VT1, VT2, VT3, VT4, VT6, VT7, VT8, VT9, and ESM6xx series
+- **MT & Office Series**: MT550L, MT560, MT750 PLUS, MT760-Infinity, MT760M, MT760L, MT770L, M510 Silent
 
-### Linux Setup
+> **Note:** Live hardware testing was performed on a **Rapoo VT3 Gen 2**. Support for all other listed models uses the official settings and ranges from `hub.rapoo.com`.
 
-1. Build using the included **Dev Container** (`.devcontainer/devcontainer.json`, based on `mcr.microsoft.com/devcontainers/rust:latest`) or directly on a host with Rust installed:
-   ```bash
-   cargo build --release
-   ```
-2. Launch the compiled native binary on your host:
-   ```bash
-   ./target/release/rust-rapoo
-   ```
-   If your user does not yet have `hidraw` permissions for your mouse, the app will automatically detect your mouse model and prompt to install a per-mouse `udev` rule.
-3. Optional read-only hardware diagnostic probe:
-   ```bash
-   ./target/release/rust-rapoo --probe
-   ```
+## Building from Source
 
-### Windows Setup
+If you prefer to build `rust-rapoo` yourself:
 
-Install the stable Rust MSVC toolchain (`rustup`), then build and run normally — `hidapi` uses the native Win32 HID API (no Zadig / WinUSB driver replacement needed):
-
-```powershell
-cargo build --release
-.\target\release\rust-rapoo.exe
-```
+- **Linux**: Open the included Dev Container (`.devcontainer/devcontainer.json`) or use a local Rust toolchain and run `cargo build --release`, then launch `./target/release/rust-rapoo`.
+- **Windows**: Install the stable Rust MSVC toolchain (`rustup`), run `cargo build --release`, and launch `.\target\release\rust-rapoo.exe`.
