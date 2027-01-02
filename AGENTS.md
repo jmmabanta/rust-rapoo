@@ -4,9 +4,11 @@
 
 ## Environment & Verification
 
-- **Linux dev**: Use `.devcontainer/devcontainer.json` for the Rust toolchain and required native headers (`libhidapi-dev`, `libudev-dev`, Wayland/X11/xkbcommon/Vulkan/fontconfig).
+- **Linux dev**: Use `devcontainer` CLI (`@devcontainers/cli`) with `.devcontainer/devcontainer.json` for the Rust toolchain and required native headers (`libhidapi-dev`, `libudev-dev`, Wayland/X11/xkbcommon/Vulkan/fontconfig):
+  - Start container: `devcontainer up --workspace-folder .`
+  - Run commands inside it: `devcontainer exec --workspace-folder . <command>`
 - **Windows dev**: Use the stable Rust MSVC toolchain (`rustup` + Visual Studio C++ Build Tools); no extra native libraries required.
-- **Verification** (run before finishing any code change; matches `.github/workflows/release.yml`):
+- **Verification** (run before finishing any code change; matches `.github/workflows/release.yml`; on Linux, run via `devcontainer exec --workspace-folder .` when the host lacks Rust/native headers):
 
 ```bash
 cargo clippy --all-targets -- -D warnings

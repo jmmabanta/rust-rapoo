@@ -50,5 +50,14 @@ Supports **93 Rapoo mouse models** from [hub.rapoo.com](https://hub.rapoo.com) a
 
 If you prefer to build `rust-rapoo` yourself:
 
-- **Linux**: Open the included Dev Container (`.devcontainer/devcontainer.json`) or use a local Rust toolchain and run `cargo build --release`, then launch `./target/release/rust-rapoo`.
+- **Linux**: Use the [Dev Container CLI](https://github.com/devcontainers/cli) (`npm install -g @devcontainers/cli`) with `.devcontainer/devcontainer.json` to get the Rust toolchain and required native libraries automatically:
+
+  ```bash
+  devcontainer up --workspace-folder .
+  devcontainer exec --workspace-folder . cargo build --release
+  ./target/release/rust-rapoo
+  ```
+
+  *(Run checks/tests with `devcontainer exec --workspace-folder . cargo test`, or build directly with a local Rust toolchain if the native headers from `.devcontainer/devcontainer.json` are installed.)*
+
 - **Windows**: Install the stable Rust MSVC toolchain (`rustup`), run `cargo build --release`, and launch `.\target\release\rust-rapoo.exe`.
