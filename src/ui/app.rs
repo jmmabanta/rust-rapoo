@@ -12,7 +12,9 @@ use crate::device::udev::PermissionBlockedDevice;
 use crate::device::worker::{DeviceCommand, DeviceEvent, HidWorkerHandle, spawn_hid_worker};
 use crate::protocol::catalog::MOUSE_CATALOG;
 use crate::protocol::codec::PROFILE_NAME_MAX_BYTES;
-use crate::protocol::{DPI_MAX_STAGES, DeviceSnapshot, PhysicalButton, TelemetrySnapshot};
+use crate::protocol::{
+    DEBOUNCE_MAX_MS, DPI_MAX_STAGES, DeviceSnapshot, PhysicalButton, TelemetrySnapshot,
+};
 use crate::ui::buttons_view::{ActionCategory, render_buttons_view};
 use crate::ui::dpi_view::render_dpi_view;
 use crate::ui::perf_view::render_perf_view;
@@ -564,6 +566,22 @@ impl RapooApp {
                 let step = drag.preview_value as u8;
                 if step != snap.performance.lod_step {
                     self.send_command(DeviceCommand::SetLodStep(step), cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            SliderKind::DebouncePress => {
+                let ms = drag.preview_value.clamp(0, DEBOUNCE_MAX_MS as i32) as u8;
+                if ms != snap.performance.debounce_press_ms {
+                    self.send_command(DeviceCommand::SetDebouncePress(ms), cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            SliderKind::DebounceRelease => {
+                let ms = drag.preview_value.clamp(0, DEBOUNCE_MAX_MS as i32) as u8;
+                if ms != snap.performance.debounce_release_ms {
+                    self.send_command(DeviceCommand::SetDebounceRelease(ms), cx);
                 } else {
                     cx.notify();
                 }

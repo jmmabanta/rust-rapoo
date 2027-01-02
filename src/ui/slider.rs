@@ -6,7 +6,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::protocol::catalog::MouseModelSpec;
-use crate::protocol::{SENSOR_ANGLE_MAX, SENSOR_ANGLE_MIN, clamp_dpi_for};
+use crate::protocol::{DEBOUNCE_MAX_MS, SENSOR_ANGLE_MAX, SENSOR_ANGLE_MIN, clamp_dpi_for};
 use crate::ui::app::RapooApp;
 use crate::ui::theme::Theme;
 
@@ -17,6 +17,8 @@ pub enum SliderKind {
     DpiY,
     SensorAngle,
     LiftOffDistance,
+    DebouncePress,
+    DebounceRelease,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,10 @@ pub fn value_from_ratio(kind: SliderKind, ratio: f32, spec: &MouseModelSpec) -> 
                 .clamp(SENSOR_ANGLE_MIN as f32, SENSOR_ANGLE_MAX as f32) as i32
         }
         SliderKind::LiftOffDistance => (1.0 + r * 10.0).round().clamp(1.0, 11.0) as i32,
+        SliderKind::DebouncePress | SliderKind::DebounceRelease => (r * DEBOUNCE_MAX_MS as f32)
+            .round()
+            .clamp(0.0, DEBOUNCE_MAX_MS as f32)
+            as i32,
     }
 }
 
@@ -74,6 +80,9 @@ pub fn ratio_from_value(kind: SliderKind, value: i32, spec: &MouseModelSpec) -> 
             / (SENSOR_ANGLE_MAX - SENSOR_ANGLE_MIN) as f32)
             .clamp(0.0, 1.0),
         SliderKind::LiftOffDistance => ((value.clamp(1, 11) - 1) as f32 / 10.0).clamp(0.0, 1.0),
+        SliderKind::DebouncePress | SliderKind::DebounceRelease => {
+            (value.clamp(0, DEBOUNCE_MAX_MS as i32) as f32 / DEBOUNCE_MAX_MS as f32).clamp(0.0, 1.0)
+        }
     }
 }
 
@@ -229,4 +238,26 @@ pub fn render_slider(
         .gap_0p5()
         .child(track_hit_area)
         .when(!scale_labels.is_empty(), |this| this.child(labels_row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SliderKind, ratio_from_value, value_from_ratio};
+    use crate::protocol::DEBOUNCE_MAX_MS;
+    use crate::protocol::catalog::MOUSE_CATALOG;
+
+    #[test]
+    fn debounce_slider_roundtrips_every_1ms_step() {
+        let spec = &MOUSE_CATALOG[0];
+        for kind in [SliderKind::DebouncePress, SliderKind::DebounceRelease] {
+            for ms in 0..=(DEBOUNCE_MAX_MS as i32) {
+                let ratio = ratio_from_value(kind, ms, spec);
+                assert_eq!(value_from_ratio(kind, ratio, spec), ms);
+            }
+            assert_eq!(value_from_ratio(kind, -0.5, spec), 0);
+            assert_eq!(value_from_ratio(kind, 1.5, spec), DEBOUNCE_MAX_MS as i32);
+            assert_eq!(ratio_from_value(kind, -5, spec), 0.0);
+            assert_eq!(ratio_from_value(kind, 99, spec), 1.0);
+        }
+    }
 }

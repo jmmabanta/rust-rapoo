@@ -11,7 +11,6 @@ use crate::ui::slider::{SliderKind, SliderMode, render_slider};
 use crate::ui::theme::Theme;
 use crate::ui::widgets::{card, pill_button, section_title, toggle_row};
 
-const DEBOUNCE_PRESETS: [u8; 6] = [0, 2, 4, 8, 12, 20];
 const SLEEP_PRESETS: [u8; 7] = [2, 5, 10, 15, 30, 60, 120];
 
 pub fn render_perf_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<RapooApp>) -> Div {
@@ -401,21 +400,25 @@ pub fn render_perf_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<
         let debounce_sleep_card = card()
             .child(section_title(
                 "Switch Debounce & Wireless Sleep",
-                "Hardware click debounce filters (0–32 ms) and wireless idle sleep timeout",
+                "Hardware click debounce filters (0–32 ms in 1 ms steps) and wireless idle sleep timeout",
             ))
-            .child(render_debounce_row(
+            .child(render_debounce_slider(
                 "Press Debounce",
-                "press",
+                "debounce-press-slider",
+                SliderKind::DebouncePress,
                 press_ms,
+                spec,
+                app,
                 cx,
-                DeviceCommand::SetDebouncePress,
             ))
-            .child(render_debounce_row(
+            .child(render_debounce_slider(
                 "Release Debounce",
-                "release",
+                "debounce-release-slider",
+                SliderKind::DebounceRelease,
                 release_ms,
+                spec,
+                app,
                 cx,
-                DeviceCommand::SetDebounceRelease,
             ))
             .child(toggle_row(
                 "toggle-sleep-timer",
@@ -458,48 +461,32 @@ pub fn render_perf_view(app: &RapooApp, snap: &DeviceSnapshot, cx: &mut Context<
     root
 }
 
-fn render_debounce_row(
+fn render_debounce_slider(
     label: &'static str,
-    tag: &'static str,
+    id: &'static str,
+    kind: SliderKind,
     current_ms: u8,
+    spec: &'static crate::protocol::catalog::MouseModelSpec,
+    app: &RapooApp,
     cx: &mut Context<RapooApp>,
-    make_cmd: fn(u8) -> DeviceCommand,
 ) -> Div {
-    let mut presets = div().flex().items_center().flex_wrap().gap_1p5();
-    presets = presets.child(
-        pill_button(SharedString::from(format!("deb-{tag}-dec")), "-1 ms", false).on_click(
-            cx.listener(move |this, _ev, _win, cx| {
-                this.send_command(make_cmd(current_ms.saturating_sub(1)), cx);
-            }),
-        ),
-    );
-
-    for (i, &ms) in DEBOUNCE_PRESETS.iter().enumerate() {
-        presets = presets.child(
-            pill_button(
-                (SharedString::from(format!("deb-{tag}-p")), i),
-                format!("{ms} ms"),
-                current_ms == ms,
-            )
-            .on_click(cx.listener(move |this, _ev, _win, cx| {
-                this.send_command(make_cmd(ms), cx);
-            })),
-        );
-    }
-
-    presets = presets.child(
-        pill_button(SharedString::from(format!("deb-{tag}-inc")), "+1 ms", false).on_click(
-            cx.listener(move |this, _ev, _win, cx| {
-                this.send_command(make_cmd((current_ms + 1).min(DEBOUNCE_MAX_MS)), cx);
-            }),
-        ),
-    );
+    let display_ms = app
+        .slider_preview_or(kind, current_ms as i32)
+        .clamp(0, DEBOUNCE_MAX_MS as i32) as u8;
+    let debounce_labels: Vec<String> = (0..=DEBOUNCE_MAX_MS)
+        .step_by(4)
+        .map(|ms| {
+            if ms == DEBOUNCE_MAX_MS {
+                format!("{ms} ms")
+            } else {
+                ms.to_string()
+            }
+        })
+        .collect();
 
     div()
         .flex()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
+        .flex_col()
         .gap_2()
         .p_3()
         .rounded_md()
@@ -510,7 +497,7 @@ fn render_debounce_row(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .justify_between()
                 .child(
                     div()
                         .text_sm()
@@ -520,11 +507,27 @@ fn render_debounce_row(
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Theme::accent())
-                        .child(format!("{current_ms} ms")),
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(Theme::accent_soft())
+                        .border_1()
+                        .border_color(Theme::accent())
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(Theme::text_primary())
+                        .child(format!("{display_ms} ms")),
                 ),
         )
-        .child(presets)
+        .child(render_slider(
+            id,
+            kind,
+            display_ms as i32,
+            spec,
+            SliderMode::Standard,
+            Some(DEBOUNCE_MAX_MS as usize + 1),
+            &debounce_labels,
+            app,
+            cx,
+        ))
 }
